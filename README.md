@@ -1,1 +1,124 @@
-# adam-verify
+# 🛡️ ADAM Verify & Watch
+
+**Local-First, Zero-ADB Android QA Automation, 24/7 Synthetic App Monitoring, and OWASP MASVS Client-Side Security & Privacy Auditor — with Tamper-Evident SHA-256 Reports.**
+
+> **Zero cloud device farms. Zero root. Zero flaky LLM pixel guessing. Zero npm runtime dependencies.**
+> Run deterministic QA flows, 24/7 live app monitoring, and on-device privacy/security hygiene audits directly on any Android 11+ device, generating standalone HTML reports with before/after screenshots and cryptographic `SHA-256` evidence.
+
+---
+
+## 🔥 Live Benchmark: 8 Major AI Android Apps Audited On-Device
+
+Using `npm run benchmark -- --preset ai-apps`, we ran a **100% read-only local `PackageManager` audit** on 8 popular AI Android apps installed from Google Play on a physical Android 14 device:
+
+| # | App | Version | Hygiene Score | Dangerous Permissions | `allowBackup` | Cleartext HTTP | Exported (No Perm) | Notable Public Manifest Facts |
+|---:|---|---|---:|---:|:---:|:---:|---:|---|
+| 1 | **Gemini** | `1.0.1029085851` | **91/100 (A)** | **0** | `false` | `false` | `8` (3 app / 5 SDK) | Delegates permissions via Google app |
+| 2 | **DeepSeek** | `2.10.2` | **91/100 (A)** | **3** | `false` | `false` | `4` (3 app / 1 SDK) | Only `CAMERA`, `READ_MEDIA_IMAGES`, `RECORD_AUDIO` |
+| 3 | **Grok** | `1.2.63` | **85/100 (A)** | **5** | `false` | `false` | `7` (6 app / 1 SDK) | Requests `READ_CONTACTS` alongside Camera/Audio/Location |
+| 4 | **Qwen Studio** | `2.12.0` | **81/100 (B)** | **7** | `false` | `false` | `3` (3 app / 0 SDK) | Smallest exported surface, 7 dangerous perms |
+| 5 | **MiniMax Code** | `4.25.1` | **78/100 (B)** | **6** | `false` | `false` | `7` (4 app / 3 SDK) | Includes `READ_PHONE_STATE` + external storage |
+| 6 | **Claude** | `1.261209.19` | **75/100 (B)** | **3** | **`true` ⚠️** | `false` | `8` (7 app / 1 SDK) | **Only app among the 8 with `android:allowBackup="true"`** |
+| 7 | **Kimi** | `3.2.1` | **75/100 (B)** | **7** | `false` | `false` | `9` (9 app / 0 SDK) | Requests fine location + `READ_PHONE_STATE` |
+| 8 | **ChatGPT** | `1.2026.335` | **75/100 (B)** | **10 ⚠️** | `false` | `false` | **18** (15 app / 3 SDK) | Declares `READ_SMS`, `SEND_SMS`, `CALL_PHONE`, `READ_CALL_LOG`, `READ_CONTACTS` |
+
+> **Methodology & Fairness Note:** This benchmark inspects **only** public local Android `PackageManager` metadata already on the device (declared permissions, manifest flags, signing certificates, and exported components). No remote servers are contacted, and exported components (such as Deep Link activities) are reported objectively as manifest attack surface—not verified exploits. Reproduce it yourself on your own phone in 2 minutes below.
+
+---
+
+## ✨ What ADAM Verify & Watch Does
+
+1. **Deterministic Android UI QA (`ADAM Verify`):**
+   - Runs declarative JSON UI suites (`launchApp`, `tap`, `typeText`, `scroll`, `scrollUntilVisible`, `waitFor`, `waitForGone`, `assertVisible`, `assertNotVisible`, `navigateBack`, `navigateHome`) on real Android devices—works across **Native, Jetpack Compose, WebView, and Flutter** apps (including full **Arabic / RTL** support).
+   - **Strict Fail-Closed Ledger (`NativeActionEvidenceLedger`):** Every physical action is tracked (`RECEIVED → VALID → INVOKED → ACKNOWLEDGED / UNKNOWN`). **`EXECUTION_UNKNOWN` ALWAYS fails closed**—no fake green builds.
+   - **Automatic Secret Redaction:** `${ENV_VAR}` inputs are resolved at runtime and always masked as `***REDACTED***` in `EVIDENCE.json` and `REPORT.html`.
+   - **Unexpected Crash Detection (`APP_CRASH_OR_EXIT`):** Immediately flags if the app exits unexpectedly to the launcher mid-flow.
+
+2. **24/7 Real-Device Synthetic Monitoring (`ADAM Watch`):**
+   - Runs your critical app flows periodically (`--interval-min 30`) on a dedicated Android phone.
+   - Tracks rolling uptime (`HISTORY.json`), archives failed runs under `incidents/`, and dispatches **deduplicated failure & recovery alerts** via **Telegram Bot API** and/or **Generic Webhook** (Slack, Discord, n8n, WhatsApp gateway).
+
+3. **Client-Side OWASP MASVS Security & Runtime Privacy Auditor:**
+   - **Local Manifest & Signing Audit (`GET /app/security-audit`):** Checks `debuggable`, `usesCleartextTraffic`, `allowBackup`, `targetSdk`, signing certificate SHA-256 & debug-cert detection, dangerous permissions (requested vs. granted), APK size, installer source, and exact **first-party vs. third-party SDK** unprotected exported components.
+   - **Live Runtime Privacy Scan:** During UI execution, scans visited screens for password/PIN/OTP fields missing `isPassword=true`, observes `FLAG_SECURE` screenshot protection, and detects unexpected shared clipboard writes (by hash only—never logging clipboard contents).
+
+4. **Standalone Tamper-Evident Reports (`REPORT.html` + `EVIDENCE.json` + `EVIDENCE.sha256`):**
+   - Generates a single self-contained HTML audit report with embedded before/after JPEG screenshots (each SHA-256 hashed), RAM/battery telemetry, security scorecards, and cryptographic integrity proof.
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+  CLI["CLI (Node.js 20+, Zero Deps)<br/>verify | watch | inspect | benchmark"]
+  BRIDGE["ADAM Native Bridge APK<br/>127.0.0.1:8765 (Bearer Token)"]
+  ACC["AdamAccessibilityService<br/>UI Tree + Snapshots + Screenshots"]
+  SEC["AppSecurityAuditor<br/>Local PackageManager OWASP v2"]
+  OUT["Tamper-Evident Artifacts<br/>REPORT.html + EVIDENCE.json + SHA-256"]
+  ALERT["Alerts (Optional)<br/>Telegram / Webhook"]
+
+  CLI -- "Loopback HTTP + Bearer" --> BRIDGE
+  BRIDGE --> ACC
+  BRIDGE --> SEC
+  CLI --> OUT
+  CLI -- "On Incident / Recovery" --> ALERT
+```
+
+---
+
+## 🚀 Quick Start (3 Minutes)
+
+### Prerequisites
+- **Node.js `>= 20`** (zero `npm install` needed!)
+- **Android 11+ device** (Android 11+ required for native `AccessibilityService.takeScreenshot`)
+- **Gradle / JDK 17** (only to build `android-native` APK once)
+
+### 1. Build & Install the Native Bridge APK
+```bash
+cd android-native
+gradle assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+Open **ADAM Native Bridge** on the phone, enable **ADAM Accessibility Service**, open **Settings (⚙️)** inside the app to copy the device-local Bearer token, and forward the loopback port if running from your PC (or run directly inside Termux on the phone with **zero ADB**):
+```bash
+adb forward tcp:8765 tcp:8765
+```
+
+### 2. Configure `.env`
+```bash
+cp .env.example .env
+# Paste your ANDROID_BRIDGE_TOKEN into .env
+```
+
+### 3. Run Your First Audit, Inspector, Monitor, or Benchmark
+```bash
+# Inspect the live phone screen and auto-generate ready-to-paste JSON selectors
+npm run inspect
+
+# Run a universal QA + Security + Screenshot audit on Android Settings
+npm run verify -- suites/example-android-settings.json --out reports/settings-audit
+
+# Run the reproducible 8-AI-Apps On-Device Security & Privacy Benchmark
+npm run benchmark -- --preset ai-apps --out reports/ai-apps-benchmark
+
+# Start 24/7 Synthetic App Monitoring (every 30 minutes)
+npm run watch -- suites/example-android-settings.json --interval-min 30 --out reports/watch-live
+
+# Run unit tests (12/12, zero external dependencies)
+npm test
+```
+
+---
+
+## 🇸🇦 نبذة سريعة بالعربية
+
+**`ADAM Verify & Watch`** أداة مفتوحة المصدر تعمل محلياً بالكامل (بدون سحابة وبدون روت) لاختبار ومراقبة تطبيقات أندرويد على أجهزة حقيقية:
+- **اختبار واجهات حتمي (`Verify`):** نقر، كتابة، تمرير ذكي، كشف انهيار فوري، إخفاء تلقائي للأسرار، ومنع النجاح الوهمي (`EXECUTION_UNKNOWN` يفشل دائماً).
+- **مراقبة حية 24/7 (`Watch`):** تشغيل دوري على هاتف حقيقي مع سجل توفر (`Uptime`) وتنبيهات فورية عبر تليجرام أو Webhook عند التعطل والتعافي.
+- **تدقيق أمان وخصوصية محلي (`OWASP MASVS v2`):** فحص الأذونات الحساسة، التشفير، النسخ الاحتياطي، التوقيع الرقمي، المكونات المكشوفة بالاسم، وفحص حقول كلمات المرور والحافظة أثناء التشغيل الحي — وتوليد تقرير `REPORT.html` بالصور وبصمة `SHA-256`.
+
+---
+
+## 📄 License & Ethics
+Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md).

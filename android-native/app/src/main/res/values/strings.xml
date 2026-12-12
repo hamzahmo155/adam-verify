@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ADAM Native Bridge</string>
+    <string name="accessibility_description">ADAM reads the visible Android UI and performs user-authorized taps, swipes and text input without ADB.</string>
+</resources>

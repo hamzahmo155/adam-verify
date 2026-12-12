@@ -1,0 +1,24 @@
+# Secrets & Environment
+.env
+.env.*
+!.env.example
+
+# Generated Audit Reports & Evidence (Local Only)
+reports/
+tmp/
+*.log
+
+# Node
+node_modules/
+
+# Android Native Build Outputs
+android-native/.gradle/
+android-native/.android-build/
+android-native/build/
+android-native/app/build/
+android-native/local.properties
+android-native/*.log
+android-native/*.dex
+android-native/*.apk
+android-native/*.jks
+android-native/*.keystore

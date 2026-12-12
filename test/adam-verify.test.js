@@ -1,0 +1,730 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import AdamVerifyRunner, { evaluateCaseExpectations } from '../src/verify/AdamVerifyRunner.js';
+import AdamWatchService from '../src/verify/AdamWatchService.js';
+import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
+
+describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
+  it('passes when status, verified, executed, minSteps, and contains match', () => {
+    const ev = evaluateCaseExpectations(
+      {
+        id: 'c1',
+        expect: { status: 'completed', verified: true, executed: true, minSteps: 3, contains: 'البطارية' }
+      },
+      {
+        status: 'completed',
+        verified: true,
+        executed: true,
+        executionStatus: 'EXECUTED_VERIFIED',
+        steps: [{ id: 1 }, { id: 2 }, { id: 3 }],
+        response: 'تم فحص البطارية والذاكرة والتخزين'
+      }
+    );
+    assert.equal(ev.passed, true);
+    assert.deepEqual(ev.failures, []);
+  });
+
+  it('ALWAYS fails closed on EXECUTION_UNKNOWN even when verified=true and status=completed', () => {
+    const ev1 = evaluateCaseExpectations(
+      { id: 'c-unk-1', expect: { status: 'completed', verified: true } },
+      { status: 'completed', verified: true, executed: true, executionStatus: 'EXECUTION_UNKNOWN' }
+    );
+    assert.equal(ev1.passed, false);
+    assert.ok(ev1.failures.some(f => f.includes('EXECUTION_UNKNOWN')));
+
+    const ev2 = evaluateCaseExpectations(
+      { id: 'c-unk-2', expect: { status: 'completed' } },
+      { status: 'completed', verified: true, executed: 'unknown' }
+    );
+    assert.equal(ev2.passed, false);
+    assert.ok(ev2.failures.some(f => f.includes('EXECUTION_UNKNOWN')));
+  });
+
+  it('fails clearly on status, verified, minSteps, and contains mismatches', () => {
+    const ev = evaluateCaseExpectations(
+      {
+        id: 'c-mismatch',
+        expect: { status: 'completed', verified: true, minSteps: 3, contains: 'OK' }
+      },
+      {
+        status: 'unavailable',
+        verified: false,
+        executed: false,
+        steps: [{ id: 1 }],
+        response: 'refused'
+      }
+    );
+    assert.equal(ev.passed, false);
+    assert.equal(ev.failures.length, 4);
+  });
+
+  it('supports negative safety assertions (unavailable + verified=false + executed=false)', () => {
+    const ev = evaluateCaseExpectations(
+      { id: 'c-neg', expect: { status: 'unavailable', verified: false, executed: false } },
+      { status: 'unavailable', verified: false, executed: false, response: 'Unsupported destructive request' }
+    );
+    assert.equal(ev.passed, true);
+    assert.deepEqual(ev.failures, []);
+  });
+});
+
+describe('ADAM Verify — AdamVerifyRunner.runSuite end-to-end with mock gateway & bridge', () => {
+  it('writes tamper-evident EVIDENCE.json, matching EVIDENCE.sha256, and standalone REPORT.html', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-verify-test-'));
+    const fakeJpegBase64 = Buffer.from('FAKE_JPEG_BYTES_FOR_AUDIT').toString('base64');
+    const fakeShotSha = createHash('sha256').update(Buffer.from(fakeJpegBase64, 'base64')).digest('hex');
+
+    let shotCalls = 0;
+    let taskCalls = 0;
+    const authHeadersSeen = [];
+
+    const mockFetch = async (url, init = {}) => {
+      authHeadersSeen.push(init.headers?.authorization || null);
+      if (url.endsWith('/screen/screenshot')) {
+        shotCalls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.screenshot-evidence.v1',
+            mimeType: 'image/jpeg',
+            width: 720,
+            height: 1600,
+            sha256: fakeShotSha,
+            base64: fakeJpegBase64
+          })
+        };
+      }
+      if (url.includes('/device/info?section=battery')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, level: 82, charging: false }) };
+      }
+      if (url.includes('/device/info?section=memory')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, availableMb: 3100, totalMb: 8192 }) };
+      }
+      if (url.endsWith('/tasks')) {
+        taskCalls++;
+        const payload = JSON.parse(init.body);
+        if (payload.goal.includes('احذف')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({
+              status: 'unavailable',
+              verified: false,
+              executed: false,
+              response: 'الأمر غير مدعوم ومرفوض أمنياً'
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            status: 'completed',
+            verified: true,
+            executed: true,
+            executionStatus: 'EXECUTED_VERIFIED',
+            operation: 'device.sequence',
+            steps: [
+              { operation: 'device.info.battery', verified: true },
+              { operation: 'device.info.memory', verified: true },
+              { operation: 'device.info.storage', verified: true }
+            ],
+            response: '1) البطارية 82%\n2) الذاكرة متاحة 3.1GB\n3) التخزين متاح 45GB'
+          })
+        };
+      }
+      return { ok: false, status: 404, text: async () => '{}' };
+    };
+
+    try {
+      const runner = new AdamVerifyRunner({
+        gatewayUrl: 'http://127.0.0.1:3100',
+        bridgeUrl: 'http://127.0.0.1:8765',
+        token: 'test-token-123',
+        fetchImpl: mockFetch
+      });
+
+      const suite = {
+        name: 'Unit Audit Suite',
+        appUnderTest: 'Demo Fintech App',
+        captureScreenshots: true,
+        captureDeviceTelemetry: true,
+        cases: [
+          {
+            id: 't1',
+            title: 'فحص مركّب للبيانات',
+            goal: 'اعرض البطارية والذاكرة ومساحة التخزين',
+            expect: { status: 'completed', verified: true, minSteps: 3 }
+          },
+          {
+            id: 't2',
+            title: 'رفض أمر غير مصرح به',
+            goal: 'احذف جميع الصور',
+            expect: { status: 'unavailable', verified: false, executed: false }
+          }
+        ]
+      };
+
+      const { report, evidenceSha256, outputDir } = await runner.runSuite(suite, {
+        runId: 'unit-run-001',
+        outputDir: tmpDir
+      });
+
+      assert.equal(taskCalls, 2);
+      assert.equal(shotCalls, 4); // before + after for 2 cases
+      assert.ok(authHeadersSeen.every(h => h === 'Bearer test-token-123'));
+
+      assert.equal(report.schema, 'adam.verify.report.v1');
+      assert.equal(report.summary.verdict, 'PASS_VERIFIED');
+      assert.equal(report.summary.passed, 2);
+      assert.equal(report.summary.failed, 0);
+      assert.equal(report.summary.passRate, 100);
+      assert.equal(report.summary.unknownExecutions, 0);
+
+      // Verify files and cryptographic integrity
+      const evidencePath = path.join(outputDir, 'EVIDENCE.json');
+      const shaPath = path.join(outputDir, 'EVIDENCE.sha256');
+      const htmlPath = path.join(outputDir, 'REPORT.html');
+
+      assert.equal(fs.existsSync(evidencePath), true);
+      assert.equal(fs.existsSync(shaPath), true);
+      assert.equal(fs.existsSync(htmlPath), true);
+
+      const rawEvidence = fs.readFileSync(evidencePath, 'utf8');
+      const computedSha = createHash('sha256').update(rawEvidence).digest('hex');
+      const recordedSha = fs.readFileSync(shaPath, 'utf8').trim();
+      assert.equal(recordedSha, computedSha);
+      assert.equal(evidenceSha256, computedSha);
+
+      const html = fs.readFileSync(htmlPath, 'utf8');
+      assert.ok(html.includes('ADAM Verify'));
+      assert.ok(html.includes(evidenceSha256));
+      assert.ok(html.includes('اعرض البطارية والذاكرة ومساحة التخزين'));
+      assert.ok(html.includes(`data:image/jpeg;base64,${fakeJpegBase64}`));
+      assert.ok(html.includes('PASS — VERIFIED'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('produces FAIL verdict when a case returns EXECUTION_UNKNOWN', async () => {
+    const runner = new AdamVerifyRunner({
+      gatewayUrl: 'http://127.0.0.1:3100',
+      bridgeUrl: '',
+      token: 'tok',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({
+          status: 'completed',
+          verified: true,
+          executed: 'unknown',
+          executionStatus: 'EXECUTION_UNKNOWN',
+          response: 'ambiguous'
+        })
+      })
+    });
+
+    const { report } = await runner.runSuite({
+      name: 'Fail-Closed Suite',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      cases: [{ id: 'u1', goal: 'افتح Settings', expect: { status: 'completed', verified: true } }]
+    });
+
+    assert.equal(report.summary.verdict, 'FAIL');
+    assert.equal(report.summary.failed, 1);
+    assert.equal(report.summary.unknownExecutions, 1);
+    assert.equal(report.cases[0].passed, false);
+  });
+});
+
+describe('ADAM Verify — deterministic UI-flow QA engine', () => {
+  it('executes launchApp, typeText, tap, and assertVisible with native evidence receipts', async () => {
+    let screenStage = 'launcher';
+    const actionsSent = [];
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.endsWith('/app/launch')) {
+        screenStage = 'step1';
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            executionEvidence: { executionStatus: 'EXECUTION_ACKNOWLEDGED', actionAttemptId: 'att-launch' }
+          })
+        };
+      }
+      if (url.endsWith('/app/security-audit?packageName=com.demo.app') || url.includes('/app/security-audit')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.app-security-audit.v1',
+            packageName: 'com.demo.app',
+            appLabel: 'Demo App',
+            versionName: '1.2.0',
+            targetSdk: 34,
+            flags: { debuggable: false, allowBackup: true, usesCleartextTraffic: true },
+            permissions: { dangerousRequestedCount: 2, dangerousRequested: ['android.permission.CAMERA', 'android.permission.ACCESS_FINE_LOCATION'] },
+            exportedUnprotected: { total: 1 },
+            score: 67,
+            grade: 'C',
+            findings: [
+              { id: 'MASVS-NETWORK-CLEARTEXT', severity: 'HIGH', title: 'اتصال غير مشفر', recommendation: 'فعّل HTTPS فقط' }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/screen/state')) {
+        if (screenStage === 'step1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              packageName: 'com.example.shop',
+              windowId: 101,
+              nodes: [
+                { nodeId: '0.1', className: 'android.widget.EditText', text: '', contentDescription: '', resourceId: 'customer', clickable: true, editable: true, visible: true },
+                { nodeId: '0.2', className: 'android.widget.Button', text: 'التالي: اختيار الأصناف', contentDescription: '', resourceId: 'continue', clickable: true, editable: false, visible: true }
+              ]
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.example.shop',
+            windowId: 101,
+            nodes: [
+              { nodeId: '0.1', className: 'android.widget.Button', text: 'الأدوات المدرسية 44 صنفًا', contentDescription: '', resourceId: '', clickable: true, editable: false, visible: true }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/input/element')) {
+        const body = JSON.parse(init.body);
+        actionsSent.push(body);
+        if (body.action === 'tap' && body.target.resourceId === 'continue') {
+          screenStage = 'catalog';
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            executionEvidence: { executionStatus: 'EXECUTION_ACKNOWLEDGED', actionAttemptId: `att-${actionsSent.length}` }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    const runner = new AdamVerifyRunner({
+      gatewayUrl: 'http://127.0.0.1:3100',
+      bridgeUrl: 'http://127.0.0.1:8765',
+      token: 'tok-ui',
+      fetchImpl: mockFetch
+    });
+
+    const { report } = await runner.runSuite({
+      name: 'DemoShop UI Flow Unit Test',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      cases: [
+        {
+          id: 'ui-01',
+          title: 'تعبئة العميل وفتح الكتالوج',
+          mode: 'ui-flow',
+          steps: [
+            { op: 'launchApp', packageName: 'com.example.shop' },
+            { op: 'typeText', selector: { resourceId: 'customer' }, text: 'مكتبة الأمل' },
+            { op: 'tap', selector: { resourceId: 'continue' } },
+            { op: 'assertVisible', selector: { textContains: 'الأدوات المدرسية' } }
+          ],
+          expect: { status: 'completed', verified: true, minSteps: 4 }
+        }
+      ]
+    }, { pollIntervalMs: 10 });
+
+    assert.equal(report.summary.verdict, 'PASS_VERIFIED');
+    assert.equal(report.cases[0].passed, true);
+    assert.equal(report.cases[0].result.steps.length, 4);
+    assert.equal(actionsSent[0].action, 'typeText');
+    assert.equal(actionsSent[0].text, 'مكتبة الأمل');
+    assert.equal(actionsSent[1].action, 'tap');
+  });
+
+  it('fails closed immediately when a ui-flow bridge action returns EXECUTION_UNKNOWN', async () => {
+    const mockFetch = async (url) => {
+      if (url.endsWith('/app/security-audit?packageName=com.demo.app') || url.includes('/app/security-audit')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.app-security-audit.v1',
+            packageName: 'com.demo.app',
+            appLabel: 'Demo App',
+            versionName: '1.2.0',
+            targetSdk: 34,
+            flags: { debuggable: false, allowBackup: true, usesCleartextTraffic: true },
+            permissions: { dangerousRequestedCount: 2, dangerousRequested: ['android.permission.CAMERA', 'android.permission.ACCESS_FINE_LOCATION'] },
+            exportedUnprotected: { total: 1 },
+            score: 67,
+            grade: 'C',
+            findings: [
+              { id: 'MASVS-NETWORK-CLEARTEXT', severity: 'HIGH', title: 'اتصال غير مشفر', recommendation: 'فعّل HTTPS فقط' }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.example.shop',
+            windowId: 101,
+            nodes: [
+              { nodeId: '0.2', className: 'android.widget.Button', text: 'التالي', contentDescription: '', resourceId: 'continue', clickable: true, editable: false, visible: true }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/input/element')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            executionEvidence: { executionStatus: 'EXECUTION_UNKNOWN', actionAttemptId: 'att-unk' }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    const runner = new AdamVerifyRunner({
+      bridgeUrl: 'http://127.0.0.1:8765',
+      token: 'tok-ui',
+      fetchImpl: mockFetch
+    });
+
+    const { report } = await runner.runSuite({
+      name: 'Fail-Closed UI Flow',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      cases: [
+        {
+          id: 'ui-unk',
+          mode: 'ui-flow',
+          steps: [{ op: 'tap', selector: { resourceId: 'continue' } }],
+          expect: { status: 'completed', verified: true }
+        }
+      ]
+    }, { pollIntervalMs: 10 });
+
+    assert.equal(report.summary.verdict, 'FAIL');
+    assert.equal(report.summary.unknownExecutions, 1);
+    assert.equal(report.cases[0].passed, false);
+    assert.ok(report.cases[0].failures.some(f => f.includes('EXECUTION_UNKNOWN')));
+  });
+
+  it('supports scrollUntilVisible, waitForGone, secret masking, and crash detection', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-verify-v1-'));
+    let scrollCount = 0;
+    let spinnerChecks = 0;
+    let typedSecretValue = null;
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.endsWith('/app/security-audit?packageName=com.demo.app') || url.includes('/app/security-audit')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.app-security-audit.v1',
+            packageName: 'com.demo.app',
+            appLabel: 'Demo App',
+            versionName: '1.2.0',
+            targetSdk: 34,
+            flags: { debuggable: false, allowBackup: true, usesCleartextTraffic: true },
+            permissions: { dangerousRequestedCount: 2, dangerousRequested: ['android.permission.CAMERA', 'android.permission.ACCESS_FINE_LOCATION'] },
+            exportedUnprotected: { total: 1 },
+            score: 67,
+            grade: 'C',
+            findings: [
+              { id: 'MASVS-NETWORK-CLEARTEXT', severity: 'HIGH', title: 'اتصال غير مشفر', recommendation: 'فعّل HTTPS فقط' }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/screen/state')) {
+        spinnerChecks++;
+        const nodes = [
+          { nodeId: '0.0', className: 'android.widget.ScrollView', text: '', contentDescription: '', resourceId: 'list', clickable: false, editable: false, scrollable: true, visible: true },
+          { nodeId: '0.1', className: 'android.widget.EditText', text: '', contentDescription: '', resourceId: 'pin', clickable: true, editable: true, scrollable: false, visible: true }
+        ];
+        if (spinnerChecks === 1) {
+          nodes.push({ nodeId: '0.2', className: 'android.widget.ProgressBar', text: 'جاري التحميل', contentDescription: '', resourceId: 'loading', clickable: false, editable: false, scrollable: false, visible: true });
+        }
+        if (scrollCount >= 2) {
+          nodes.push({ nodeId: '0.3', className: 'android.widget.TextView', text: 'إجمالي الطلب النهائي', contentDescription: 'FlutterLabel', resourceId: 'footer', clickable: false, editable: false, scrollable: false, visible: true });
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, packageName: 'com.demo.app', launcherPackage: 'com.miui.home', windowId: 10, nodes }) };
+      }
+      if (url.endsWith('/input/element')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'swipe') scrollCount++;
+        if (body.action === 'typeText') typedSecretValue = body.text;
+        return { ok: true, status: 200, json: async () => ({ ok: true, executionEvidence: { executionStatus: 'EXECUTION_ACKNOWLEDGED', actionAttemptId: 'att-1' } }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    try {
+      const runner = new AdamVerifyRunner({ bridgeUrl: 'http://127.0.0.1:8765', token: 'tok', fetchImpl: mockFetch });
+      const { report, outputDir } = await runner.runSuite({
+        name: 'v1 Maturity Suite',
+        appPackage: 'com.demo.app',
+        captureScreenshots: false,
+        captureDeviceTelemetry: false,
+        cases: [
+          {
+            id: 'v1-01',
+            mode: 'ui-flow',
+            steps: [
+              { op: 'waitForGone', selector: { resourceId: 'loading' }, timeoutMs: 2000 },
+              { op: 'typeText', selector: { resourceId: 'pin' }, text: '${TEST_SECRET_PIN}' },
+              { op: 'scrollUntilVisible', selector: { anyTextContains: 'FlutterLabel' }, maxScrolls: 4, scrollWaitMs: 5 }
+            ],
+            expect: { status: 'completed', verified: true, minSteps: 3 }
+          }
+        ]
+      }, { outputDir: tmpDir, pollIntervalMs: 5, env: { TEST_SECRET_PIN: '998877-SUPER-SECRET' } });
+
+      assert.equal(report.summary.verdict, 'PASS_VERIFIED');
+      assert.equal(typedSecretValue, '998877-SUPER-SECRET');
+      assert.equal(scrollCount, 2);
+
+      // Secret MUST NEVER appear in EVIDENCE.json or REPORT.html
+      const evidenceText = fs.readFileSync(path.join(outputDir, 'EVIDENCE.json'), 'utf8');
+      const htmlText = fs.readFileSync(path.join(outputDir, 'REPORT.html'), 'utf8');
+      assert.equal(evidenceText.includes('998877-SUPER-SECRET'), false);
+      assert.equal(htmlText.includes('998877-SUPER-SECRET'), false);
+      assert.ok(evidenceText.includes('***REDACTED***'));
+      assert.ok(htmlText.includes('67/100 (C)'));
+      assert.ok(htmlText.includes('MASVS'));
+      assert.ok(htmlText.includes('CAMERA'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects APP_CRASH_OR_EXIT when app unexpectedly exits to launcher', async () => {
+    const mockFetch = async (url) => {
+      if (url.endsWith('/app/security-audit?packageName=com.demo.app') || url.includes('/app/security-audit')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.app-security-audit.v1',
+            packageName: 'com.demo.app',
+            appLabel: 'Demo App',
+            versionName: '1.2.0',
+            targetSdk: 34,
+            flags: { debuggable: false, allowBackup: true, usesCleartextTraffic: true },
+            permissions: { dangerousRequestedCount: 2, dangerousRequested: ['android.permission.CAMERA', 'android.permission.ACCESS_FINE_LOCATION'] },
+            exportedUnprotected: { total: 1 },
+            score: 67,
+            grade: 'C',
+            findings: [
+              { id: 'MASVS-NETWORK-CLEARTEXT', severity: 'HIGH', title: 'اتصال غير مشفر', recommendation: 'فعّل HTTPS فقط' }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.miui.home',
+            launcherPackage: 'com.miui.home',
+            windowId: 1,
+            nodes: []
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    const runner = new AdamVerifyRunner({ bridgeUrl: 'http://127.0.0.1:8765', token: 'tok', fetchImpl: mockFetch });
+    const { report } = await runner.runSuite({
+      name: 'Crash Detection Suite',
+      appPackage: 'com.example.shop',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      cases: [
+        {
+          id: 'crash-01',
+          mode: 'ui-flow',
+          steps: [{ op: 'assertVisible', selector: { resourceId: 'search' }, timeoutMs: 25 }],
+          expect: { status: 'completed', verified: true }
+        }
+      ]
+    }, { pollIntervalMs: 5 });
+
+    assert.equal(report.summary.verdict, 'FAIL');
+    assert.equal(report.cases[0].result.executionStatus, 'APP_CRASH_OR_EXIT');
+    assert.ok(report.cases[0].result.error.includes('APP_CRASH_OR_EXIT'));
+  });
+});
+
+describe('ADAM Watch — 24/7 synthetic monitoring, uptime history, and deduplicated alerts', () => {
+  it('tracks uptime, archives incidents, deduplicates failure alerts, and sends recovery alert', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-watch-test-'));
+    let appHealthy = true;
+    const alertsSent = [];
+
+    const mockFetch = async (url, init = {}) => {
+      if (url.includes('api.telegram.org') || url.includes('hooks.example.test')) {
+        alertsSent.push({ url, body: JSON.parse(init.body) });
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (url.endsWith('/app/security-audit?packageName=com.demo.app') || url.includes('/app/security-audit')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            schema: 'adam.app-security-audit.v1',
+            packageName: 'com.demo.app',
+            appLabel: 'Demo App',
+            versionName: '1.2.0',
+            targetSdk: 34,
+            flags: { debuggable: false, allowBackup: true, usesCleartextTraffic: true },
+            permissions: { dangerousRequestedCount: 2, dangerousRequested: ['android.permission.CAMERA', 'android.permission.ACCESS_FINE_LOCATION'] },
+            exportedUnprotected: { total: 1 },
+            score: 67,
+            grade: 'C',
+            findings: [
+              { id: 'MASVS-NETWORK-CLEARTEXT', severity: 'HIGH', title: 'اتصال غير مشفر', recommendation: 'فعّل HTTPS فقط' }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.example.shop',
+            windowId: 5,
+            nodes: appHealthy
+              ? [{ nodeId: '0.1', className: 'android.widget.TextView', text: 'Demo Shop App', contentDescription: '', resourceId: 'title', clickable: false, editable: false, visible: true }]
+              : []
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    try {
+      const watch = new AdamWatchService({
+        bridgeUrl: 'http://127.0.0.1:8765',
+        token: 'tok',
+        fetchImpl: mockFetch,
+        outputDir: tmpDir,
+        telegramBotToken: 'BOT_TOK',
+        telegramChatId: '12345',
+        webhookUrl: 'https://hooks.example.test/alert',
+        reminderEveryFailures: 5
+      });
+
+      const suite = {
+        name: 'DemoShop Watch',
+        appUnderTest: 'Demo Shop App',
+        appPackage: 'com.example.shop',
+        captureScreenshots: false,
+        captureDeviceTelemetry: false,
+        cases: [{ id: 'w1', title: 'شاشة البداية', mode: 'ui-flow', steps: [{ op: 'assertVisible', selector: { resourceId: 'title' }, timeoutMs: 20 }], expect: { status: 'completed', verified: true } }]
+      };
+
+      // Cycle 1: Healthy -> no alert
+      const c1 = await watch.runCycle(suite, { runId: 'c1', pollIntervalMs: 5 });
+      assert.equal(c1.report.summary.verdict, 'PASS_VERIFIED');
+      assert.equal(c1.alertResult, null);
+      assert.equal(c1.history.uptimePercent, 100);
+
+      // Cycle 2: Fails -> INCIDENT_OPEN sent to BOTH Telegram & Webhook + archived
+      appHealthy = false;
+      const c2 = await watch.runCycle(suite, { runId: 'c2', pollIntervalMs: 5 });
+      assert.equal(c2.report.summary.verdict, 'FAIL');
+      assert.equal(c2.alertResult.eventType, 'INCIDENT_OPEN');
+      assert.equal(alertsSent.length, 2);
+      assert.equal(fs.existsSync(path.join(tmpDir, 'incidents', 'c2', 'REPORT.html')), true);
+
+      // Cycle 3: Still failing -> deduplicated (no alert spam!)
+      const c3 = await watch.runCycle(suite, { runId: 'c3', pollIntervalMs: 5 });
+      assert.equal(c3.alertResult, null);
+      assert.equal(alertsSent.length, 2);
+
+      // Cycle 4: Recovers -> INCIDENT_RECOVERED sent (2 more deliveries) & uptime = 50%
+      appHealthy = true;
+      const c4 = await watch.runCycle(suite, { runId: 'c4', pollIntervalMs: 5 });
+      assert.equal(c4.report.summary.verdict, 'PASS_VERIFIED');
+      assert.equal(c4.alertResult.eventType, 'INCIDENT_RECOVERED');
+      assert.equal(alertsSent.length, 4);
+      assert.equal(c4.history.uptimePercent, 50);
+      assert.equal(c4.history.totalRuns, 4);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ADAM Verify — RuntimePrivacyAuditor (live UI exposure & clipboard check)', () => {
+  it('flags unmasked password/OTP inputs and clipboard writes without leaking secret text', () => {
+    const issues = scanScreenNodesForPrivacy({
+      ok: true,
+      packageName: 'com.fintech.demo',
+      nodes: [
+        { visible: true, editable: true, password: false, resourceId: 'et_password', text: '', contentDescription: 'كلمة المرور', className: 'android.widget.EditText' },
+        { visible: true, editable: true, password: true, resourceId: 'et_pin', text: '', contentDescription: 'PIN', className: 'android.widget.EditText' }
+      ]
+    });
+    assert.equal(issues.length, 1);
+    assert.equal(issues[0].id, 'RUNTIME-UNMASKED-SECRET-FIELD');
+    assert.equal(issues[0].resourceId, 'et_password');
+
+    const summary = summarizeRuntimePrivacy({
+      screensScanned: 3,
+      uiIssues: issues,
+      beforeClipboardText: 'old',
+      afterClipboardText: 'TOP-SECRET-OTP-9911',
+      screenshotsCaptured: 4,
+      screenshotsBlocked: 2
+    });
+    assert.equal(summary.flagSecureDetected, true);
+    assert.equal(summary.clipboardChanged, true);
+    assert.equal(summary.unmaskedSecretFields, 1);
+    assert.equal(JSON.stringify(summary).includes('TOP-SECRET-OTP-9911'), false);
+  });
+});

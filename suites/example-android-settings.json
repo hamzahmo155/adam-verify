@@ -1,0 +1,41 @@
+{
+  "name": "ADAM Verify — Universal Android Settings Smoke & Security Audit",
+  "appUnderTest": "Android Settings (com.android.settings)",
+  "appPackage": "com.android.settings",
+  "captureScreenshots": true,
+  "captureDeviceTelemetry": true,
+  "runSecurityAudit": true,
+  "cases": [
+    {
+      "id": "settings-01-launch-and-verify",
+      "title": "Launch Android Settings and verify foreground UI",
+      "goal": "Launch com.android.settings, confirm foreground package, and verify visible nodes",
+      "mode": "ui-flow",
+      "steps": [
+        { "op": "launchApp", "packageName": "com.android.settings", "waitMs": 1200, "label": "Launch Android Settings" },
+        { "op": "assertVisible", "selector": { "clickable": true }, "label": "Confirm interactive Settings elements rendered" }
+      ],
+      "expect": {
+        "status": "completed",
+        "verified": true,
+        "minSteps": 2
+      }
+    },
+    {
+      "id": "settings-02-scroll-and-exit",
+      "title": "Scroll Settings list and return safely to Home",
+      "goal": "Scroll forward/backward on Settings list, verify stability, then navigate Home",
+      "mode": "ui-flow",
+      "steps": [
+        { "op": "scroll", "direction": "forward", "waitMs": 700, "label": "Scroll down Settings list" },
+        { "op": "scroll", "direction": "backward", "waitMs": 700, "label": "Scroll back up Settings list" },
+        { "op": "navigateHome", "waitMs": 600, "label": "Return cleanly to device Home screen" }
+      ],
+      "expect": {
+        "status": "completed",
+        "verified": true,
+        "minSteps": 3
+      }
+    }
+  ]
+}

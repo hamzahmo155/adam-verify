@@ -1,0 +1,6 @@
+<resources>
+    <item name="browser_address" type="id" />
+    <item name="open_browser" type="id" />
+    <item name="agent_prompt" type="id" />
+    <item name="agent_reply" type="id" />
+</resources>

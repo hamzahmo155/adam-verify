@@ -1,0 +1,29 @@
+{
+  "name": "adam-verify",
+  "version": "1.0.0",
+  "description": "Local-first, zero-ADB Android QA automation, 24/7 synthetic app monitor, and OWASP MASVS client-side privacy & security auditor with cryptographic SHA-256 evidence.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "verify": "node scripts/adam-verify.mjs",
+    "watch": "node scripts/adam-watch.mjs",
+    "inspect": "node scripts/adam-verify-inspect.mjs",
+    "benchmark": "node scripts/adam-security-benchmark.mjs"
+  },
+  "keywords": [
+    "android",
+    "qa",
+    "mobile-testing",
+    "security-audit",
+    "owasp-masvs",
+    "privacy",
+    "synthetic-monitoring",
+    "accessibility",
+    "local-first",
+    "evidence-driven"
+  ],
+  "license": "Apache-2.0"
+}

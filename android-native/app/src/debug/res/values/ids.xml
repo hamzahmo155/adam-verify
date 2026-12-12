@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSE-1 / MSE-2 debug-only fixture view ids. Debug source set only; never in release. -->
+<resources>
+    <item name="role_status" type="id" />
+    <item name="role_token" type="id" />
+    <item name="transfer_token" type="id" />
+    <item name="fixture_status" type="id" />
+    <item name="fixture_control" type="id" />
+    <item name="fixture_reveal" type="id" />
+    <item name="fixture_token" type="id" />
+    <item name="choice_status" type="id" />
+    <item name="choice_token" type="id" />
+</resources>

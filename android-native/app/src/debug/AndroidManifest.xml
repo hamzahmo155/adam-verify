@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSE-1 debug-only fixture. This manifest exists ONLY in the debug source set;
+     it is never merged into a release build. The activity exposes a tiny,
+     side-effect-free world through the ordinary accessibility tree so the REAL
+     production exploration path can be exercised end to end. It defines a world
+     and a terminal condition, never a procedure. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name=".TargetRoleFixtureActivity" android:exported="true" android:label="ADAM Target Role Fixture" />
+        <activity android:name=".TransferFixtureActivity" android:exported="true" android:label="ADAM Transfer Fixture" />
+        <activity
+            android:name=".ExplorationFixtureActivity"
+            android:exported="true"
+            android:label="ADAM Exploration Fixture" />
+        <activity
+            android:name=".ChoiceFixtureActivity"
+            android:exported="true"
+            android:label="ADAM Choice Fixture" />
+    </application>
+</manifest>
