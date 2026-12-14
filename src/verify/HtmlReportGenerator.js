@@ -200,6 +200,37 @@ function renderDeepProfileSection(dp) {
   </section>`;
 }
 
+function renderApkStaticSection(apk) {
+  if (!apk || apk.ok === false || !apk.structure) return '';
+  const abisText = apk.structure.abis?.length
+    ? apk.structure.abis.map((a) => `${a.abi} (${a.compressedMb}MB)`).join(' • ')
+    : 'Pure DEX / Split ABI';
+  const findingsHtml = apk.findings?.length
+    ? `<ul class="findings">${apk.findings.map((f) => {
+        const sevCls = f.severity === 'CRITICAL' || f.severity === 'HIGH' ? 'sev-high' : f.severity === 'MEDIUM' ? 'sev-med' : 'sev-low';
+        return `<li><span class="sev ${sevCls}">${esc(f.severity)}</span> <code>${esc(f.id)}</code> <strong>${esc(f.title)}</strong><div class="impact">${esc(f.impact)}</div><div class="rec">${esc(f.recommendation)}</div></li>`;
+      }).join('')}</ul>`
+    : `<p class="clean-sec">✅ لم تُرصد أي مفاتيح مسرّبة أو روابط HTTP صريحة في موارد الحزمة المفحوصة (${apk.filesScannedForHygiene} ملف).</p>`;
+
+  return `<section class="sec-card" style="border-top-color:#059669">
+    <div class="sec-head">
+      <div>
+        <h2>📦 الفحص الثابت لبنية الحزمة (Local APK Static Analyzer)</h2>
+        <p>حجم الـ APK الأساسي: <code>${apk.totalApkMb} MB</code> • عدد الملفات: <code>${apk.entryCount}</code> • ملفات موارد مفحوصة: <code>${apk.filesScannedForHygiene}</code></p>
+      </div>
+    </div>
+    <div class="meta-grid">
+      <div><span>ملفات DEX</span><code>${apk.structure.dexCount} (${apk.structure.dexUncompressedMb} MB)</code></div>
+      <div><span>الموارد / الأصول</span><code>res: ${apk.structure.resCompressedMb}MB • assets: ${apk.structure.assetsCompressedMb}MB</code></div>
+      <div><span>توقيع v2/v3 Block</span><code>${apk.signingScheme?.v2OrV3SigningBlock ? '✅ مفعّل' : '⚠️ غير مرصود'}</code></div>
+      <div><span>ملف network_security_config</span><code>${apk.hasNetworkSecurityConfig ? '✅ موجود' : 'غير موجود صراحةً'}</code></div>
+      <div><span>المعماريات الأصلية (ABIs)</span><code>${esc(abisText)}</code></div>
+      <div><span>مفاتيح حساسة مرصودة</span><code>${apk.secretHygieneHits?.length || 0}</code></div>
+    </div>
+    ${findingsHtml}
+  </section>`;
+}
+
 export function renderHtmlAuditReport(report, evidenceSha256) {
   const s = report.summary;
   const perf = summarizePerformance(report);
@@ -207,6 +238,7 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
   const verdictLabel = s.verdict === 'PASS_VERIFIED' ? '✅ PASS — VERIFIED' : '❌ FAIL';
   const secHtml = renderSecuritySection(report.securityAudit, report.runtimePrivacyAudit);
   const deepHtml = renderDeepProfileSection(report.deepProfile);
+  const apkStaticHtml = renderApkStaticSection(report.apkStaticAudit);
 
   const secSummaryText = report.securityAudit?.ok
     ? `تقييم النظافة الأمنية ${report.securityAudit.score}/100 (${report.securityAudit.grade}) — ${report.securityAudit.findings?.length || 0} ملاحظات قابلة للمراجعة الهندسية.`
@@ -370,6 +402,7 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
 
   ${execSummaryHtml}
   ${deepHtml}
+  ${apkStaticHtml}
   ${secHtml}
   ${caseCards}
 </div>

@@ -12,9 +12,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { renderHtmlAuditReport } from './HtmlReportGenerator.js';
+import { renderJUnitXml } from './JUnitReportGenerator.js';
 import { executeUiFlow } from './DeterministicUiFlowExecutor.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from './RuntimePrivacyAuditor.js';
 import { resetGfxProfiler, collectDeepDeviceProfile } from './DeepDeviceProfiler.js';
+import { analyzeInstalledPackageApk } from './ApkStaticAnalyzer.js';
 
 function sha256Text(text) {
   return createHash('sha256').update(String(text)).digest('hex');
@@ -298,6 +300,14 @@ export default class AdamVerifyRunner {
     const afterClipboardText = runSecAudit ? await this.readClipboard() : null;
     const deepProfile = options.deepProfileOverride
       ?? (runDeepProfile ? collectDeepDeviceProfile(suite.appPackage) : null);
+    let apkStaticAudit = options.apkStaticAuditOverride ?? null;
+    if (!apkStaticAudit && runDeepProfile && suite.apkStaticAudit === true) {
+      try {
+        apkStaticAudit = analyzeInstalledPackageApk(suite.appPackage);
+      } catch (e) {
+        apkStaticAudit = { ok: false, error: e?.message || 'APK_STATIC_AUDIT_FAILED' };
+      }
+    }
     const runtimePrivacyAudit = runSecAudit
       ? summarizeRuntimePrivacy({
           screensScanned,
@@ -319,6 +329,7 @@ export default class AdamVerifyRunner {
       securityAudit: securityAudit?.ok ? securityAudit : (securityAudit ? { ok: false, error: securityAudit.error || 'UNAVAILABLE' } : null),
       runtimePrivacyAudit,
       deepProfile,
+      apkStaticAudit,
       startedAt,
       finishedAt: new Date().toISOString(),
       totalDurationMs: Date.now() - startMs,
@@ -345,6 +356,7 @@ export default class AdamVerifyRunner {
       fs.writeFileSync(path.join(outputDir, 'EVIDENCE.sha256'), `${evidenceSha256}\n`, 'utf8');
       const html = renderHtmlAuditReport(report, evidenceSha256);
       fs.writeFileSync(path.join(outputDir, 'REPORT.html'), html, 'utf8');
+      fs.writeFileSync(path.join(outputDir, 'JUNIT.xml'), renderJUnitXml(report, evidenceSha256), 'utf8');
     }
 
     return { report, evidenceSha256, outputDir };

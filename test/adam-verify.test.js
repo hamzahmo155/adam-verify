@@ -9,6 +9,10 @@ import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
 import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml, dispatchReleaseDiffAlerts } from '../src/verify/ReleaseDiffEngine.js';
 import { normalizeArabicDigits, parseMeminfo, parseGfxinfo, parsePackageDeepIntel, parseAppLogcat } from '../src/verify/DeepDeviceProfiler.js';
+import { analyzeApkBuffer } from '../src/verify/ApkStaticAnalyzer.js';
+import { renderJUnitXml } from '../src/verify/JUnitReportGenerator.js';
+import { compareAuditRuns, renderQualityDiffHtml } from '../src/verify/RunQualityDiff.js';
+import { createStudioServer } from '../src/verify/StudioServer.js';
 
 describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
   it('passes when status, verified, executed, minSteps, and contains match', () => {
@@ -846,5 +850,144 @@ describe('ADAM Verify — DeepDeviceProfiler (Arabic meminfo, gfxinfo, Deep-Link
     const logs = parseAppLogcat('12-14 E com.demo.app RuntimeException\nFATAL EXCEPTION: main com.demo.app', 'com.demo.app');
     assert.equal(logs.fatalExceptions, 1);
     assert.ok(logs.errorSampleCount >= 1);
+  });
+});
+
+function buildStoredZip(files) {
+  const localChunks = [];
+  const cdChunks = [];
+  let offset = 0;
+  for (const { name, content } of files) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0, 8); // stored
+    lfh.writeUInt32LE(dataBuf.length, 18);
+    lfh.writeUInt32LE(dataBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    localChunks.push(lfh, nameBuf, dataBuf);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(0, 10);
+    cd.writeUInt32LE(dataBuf.length, 20);
+    cd.writeUInt32LE(dataBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdChunks.push(cd, nameBuf);
+    offset += 30 + nameBuf.length + dataBuf.length;
+  }
+  const cdBuf = Buffer.concat(cdChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localChunks, cdBuf, eocd]);
+}
+
+describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and StudioServer', () => {
+  it('analyzes APK ZIP structure, detects & redacts bundled secret patterns, and flags cleartext URLs', () => {
+    const fakeKey = 'AKIA1234567890ABCDEF';
+    const apkBuf = buildStoredZip([
+      { name: 'classes.dex', content: Buffer.alloc(2048) },
+      { name: 'lib/arm64-v8a/libengine.so', content: Buffer.alloc(4096) },
+      { name: 'res/xml/network_security_config.xml', content: '<network-security-config/>' },
+      { name: 'assets/config.json', content: JSON.stringify({ key: fakeKey, api: 'http://legacy.demo.test/v1' }) }
+    ]);
+    const res = analyzeApkBuffer(apkBuf, { packageName: 'com.demo.apk' });
+    assert.equal(res.structure.dexCount, 1);
+    assert.equal(res.structure.abis.length, 1);
+    assert.equal(res.hasNetworkSecurityConfig, true);
+    assert.ok(res.cleartextResourceHosts.includes('legacy.demo.test'));
+    assert.equal(res.secretHygieneHits.length, 1);
+    assert.equal(res.secretHygieneHits[0].id, 'STATIC-AWS-KEY');
+    // Secret MUST be strictly redacted in output
+    assert.equal(JSON.stringify(res).includes(fakeKey), false);
+    assert.ok(res.secretHygieneHits[0].preview.includes('***REDACTED***'));
+  });
+
+  it('generates valid JUnit XML with pass/fail cases and sha256 property', () => {
+    const xml = renderJUnitXml({
+      suiteName: 'CI Suite',
+      appPackage: 'com.demo.app',
+      startedAt: '2026-12-14T00:00:00Z',
+      totalDurationMs: 2500,
+      summary: { total: 2, passed: 1, failed: 1, unknownExecutions: 0, verdict: 'FAIL' },
+      cases: [
+        { id: 'c1', title: 'Launch', passed: true, durationMs: 1200 },
+        { id: 'c2', title: 'Search', passed: false, durationMs: 1300, failures: ['Element missing'], result: { executionStatus: 'ASSERTION_FAILED', response: 'missing' } }
+      ]
+    }, 'abc123sha');
+    assert.ok(xml.includes('<testsuites'));
+    assert.ok(xml.includes('tests="2" failures="1"'));
+    assert.ok(xml.includes('<failure message="Element missing"'));
+    assert.ok(xml.includes('abc123sha'));
+  });
+
+  it('compares two audit runs and flags latency, jank, PSS memory, and security regressions', () => {
+    const base = {
+      runId: 'r1',
+      appUnderTest: 'DemoApp',
+      totalDurationMs: 10000,
+      summary: { passRate: 100 },
+      securityAudit: { score: 90 },
+      deepProfile: { graphics: { jankyPercent: 2.0, p99Ms: 30 }, memory: { totalPssMb: 120 } },
+      cases: [{ id: 'c1', title: 'Home', passed: true, durationMs: 3000 }]
+    };
+    const cand = {
+      runId: 'r2',
+      appUnderTest: 'DemoApp',
+      totalDurationMs: 15000,
+      summary: { passRate: 80 },
+      securityAudit: { score: 70 },
+      deepProfile: { graphics: { jankyPercent: 7.5, p99Ms: 140 }, memory: { totalPssMb: 185 } },
+      cases: [{ id: 'c1', title: 'Home', passed: false, durationMs: 5000 }]
+    };
+    const diff = compareAuditRuns(base, cand);
+    assert.equal(diff.verdict, 'REGRESSION_DETECTED');
+    assert.ok(diff.regressions.length >= 5);
+    const html = renderQualityDiffHtml(diff);
+    assert.ok(html.includes('REGRESSION_DETECTED'));
+    assert.ok(html.includes('DemoApp'));
+  });
+
+  it('serves ADAM Verify Studio dashboard, discovers reports, and blocks path traversal', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-studio-test-'));
+    fs.mkdirSync(path.join(tmpDir, 'run1'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'run1', 'EVIDENCE.json'), JSON.stringify({
+      runId: 'run1',
+      appUnderTest: 'StudioTestApp',
+      totalDurationMs: 1500,
+      summary: { verdict: 'PASS_VERIFIED', passed: 2, total: 2, passRate: 100 }
+    }));
+    fs.writeFileSync(path.join(tmpDir, 'run1', 'REPORT.html'), '<html>ok</html>');
+
+    const server = createStudioServer({ reportsDir: tmpDir, token: '' });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      const home = await fetch(`http://127.0.0.1:${port}/`);
+      assert.equal(home.status, 200);
+      assert.ok((await home.text()).includes('ADAM Verify Studio'));
+
+      const reps = await (await fetch(`http://127.0.0.1:${port}/api/reports`)).json();
+      assert.equal(reps.audits.length, 1);
+      assert.equal(reps.audits[0].appUnderTest, 'StudioTestApp');
+
+      const repHtml = await fetch(`http://127.0.0.1:${port}/reports/run1/REPORT.html`);
+      assert.equal(repHtml.status, 200);
+
+      const trav = await fetch(`http://127.0.0.1:${port}/reports/..%2F..%2Fpackage.json`);
+      assert.equal(trav.status, 403);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

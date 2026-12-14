@@ -1,6 +1,10 @@
 # 🛡️ ADAM Verify & Watch
 
-**Local-First, Zero-ADB Android QA Automation, 24/7 Synthetic App Monitoring, and OWASP MASVS Client-Side Security & Privacy Auditor — with Tamper-Evident SHA-256 Reports.**
+[![CI](https://github.com/hamzahmo155/adam-verify/actions/workflows/ci.yml/badge.svg)](https://github.com/hamzahmo155/adam-verify/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
+
+**Local-First, Zero-ADB Android QA Automation, 24/7 Synthetic App Monitoring, Deep Performance/APK Profiler, and Executive Studio — with Tamper-Evident SHA-256 & JUnit XML Reports.**
 
 > **Zero cloud device farms. Zero root. Zero flaky LLM pixel guessing. Zero npm runtime dependencies.**
 > Run deterministic QA flows, 24/7 live app monitoring, and on-device privacy/security hygiene audits directly on any Android 11+ device, generating standalone HTML reports with before/after screenshots and cryptographic `SHA-256` evidence.
@@ -104,6 +108,15 @@ npm run benchmark -- --preset ai-apps --out reports/ai-apps-benchmark
 
 # Track Play Store updates & release-over-release permission/security diffs (Release Diff Radar)
 npm run release-diff -- com.android.settings --out reports/release-radar
+
+# Deep static APK structure, ABI bloat, & secret hygiene audit (zero external deps)
+npm run apk-audit -- --apk path/to/app.apk
+
+# Compare two EVIDENCE.json runs for latency, Frame Jank, PSS memory & security regressions
+npm run quality-diff -- reports/run-old/EVIDENCE.json reports/run-new/EVIDENCE.json --out reports/diff
+
+# Launch ADAM Verify Studio (Executive Web Dashboard + No-Code Visual Suite Builder on 127.0.0.1:4100)
+npm run studio
 
 # Start 24/7 Synthetic App Monitoring (every 30 minutes)
 npm run watch -- suites/example-android-settings.json --interval-min 30 --out reports/watch-live
