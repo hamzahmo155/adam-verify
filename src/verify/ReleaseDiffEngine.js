@@ -177,6 +177,81 @@ export function renderOutreachDraft(diff) {
   return { subject, body };
 }
 
+export async function dispatchReleaseDiffAlerts(changedEntries, sha256, alertConfig = {}) {
+  if (!Array.isArray(changedEntries) || changedEntries.length === 0) return null;
+  const fetchImpl = alertConfig.fetchImpl || globalThis.fetch;
+  const lines = [
+    `📡 [ADAM Release Diff Radar] تم رصد ${changedEntries.length} تحديث(ات) جديدة:`
+  ];
+  for (const entry of changedEntries) {
+    const d = entry.diff;
+    lines.push(
+      `• ${d.appLabel} (${d.packageName}): v${d.fromVersion.versionName} → v${d.toVersion.versionName} | [${d.severity}] | الدرجة: ${d.score.before}→${d.score.after}`
+    );
+    if (d.permissions.added.length) {
+      lines.push(`  +أذونات: ${d.permissions.added.map((p) => p.replace('android.permission.', '')).join(', ')}`);
+    }
+    if (d.exportedComponents.added.length) {
+      lines.push(`  +مكونات مكشوفة: ${d.exportedComponents.added.length}`);
+    }
+  }
+  lines.push(`SHA-256: ${String(sha256 || '').slice(0, 16)}...`);
+  const text = lines.join('\n');
+  const deliveries = [];
+
+  if (alertConfig.telegramBotToken && alertConfig.telegramChatId) {
+    try {
+      const res = await fetchImpl(
+        `https://api.telegram.org/bot${alertConfig.telegramBotToken}/sendMessage`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: alertConfig.telegramChatId,
+            text,
+            disable_web_page_preview: true
+          }),
+          signal: AbortSignal.timeout(10000)
+        }
+      );
+      deliveries.push({ channel: 'telegram', ok: Boolean(res.ok), status: res.status });
+    } catch (e) {
+      deliveries.push({ channel: 'telegram', ok: false, error: e?.message || 'TELEGRAM_ERROR' });
+    }
+  }
+
+  if (alertConfig.webhookUrl) {
+    try {
+      const res = await fetchImpl(alertConfig.webhookUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          schema: 'adam.release-diff-alert.v1',
+          changedCount: changedEntries.length,
+          evidenceSha256: sha256,
+          message: text,
+          updates: changedEntries.map((e) => ({
+            packageName: e.diff.packageName,
+            appLabel: e.diff.appLabel,
+            fromVersion: e.diff.fromVersion,
+            toVersion: e.diff.toVersion,
+            severity: e.diff.severity,
+            score: e.diff.score,
+            permissionsAdded: e.diff.permissions.added,
+            exportedAddedCount: e.diff.exportedComponents.added.length
+          }))
+        }),
+        signal: AbortSignal.timeout(10000)
+      });
+      deliveries.push({ channel: 'webhook', ok: Boolean(res.ok), status: res.status });
+    } catch (e) {
+      deliveries.push({ channel: 'webhook', ok: false, error: e?.message || 'WEBHOOK_ERROR' });
+    }
+  }
+
+  return { text, deliveries };
+}
+
 function esc(v) {
   return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }

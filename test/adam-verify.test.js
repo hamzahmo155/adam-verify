@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import AdamVerifyRunner, { evaluateCaseExpectations } from '../src/verify/AdamVerifyRunner.js';
 import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
-import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml } from '../src/verify/ReleaseDiffEngine.js';
+import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml, dispatchReleaseDiffAlerts } from '../src/verify/ReleaseDiffEngine.js';
 
 describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
   it('passes when status, verified, executed, minSteps, and contains match', () => {
@@ -731,7 +731,7 @@ describe('ADAM Verify — RuntimePrivacyAuditor (live UI exposure & clipboard ch
 });
 
 describe('ADAM Verify — ReleaseDiffEngine (release-over-release regression & CTO draft)', () => {
-  it('detects version bump, new permission, new exported component, cleartext flip, and renders draft + HTML', () => {
+  it('detects version bump, new permission, new exported component, cleartext flip, and renders draft + HTML', async () => {
     const prev = {
       packageName: 'com.example.shop',
       appLabel: 'متجر المثال',
@@ -790,5 +790,24 @@ describe('ADAM Verify — ReleaseDiffEngine (release-over-release regression & C
     assert.ok(html.includes('متجر المثال'));
     assert.ok(html.includes('HIGH DIFF'));
     assert.ok(html.includes('deadbeef1234'));
+
+    const sent = [];
+    const alertRes = await dispatchReleaseDiffAlerts(
+      [{ diff }],
+      'deadbeef1234',
+      {
+        telegramBotToken: 'BOT',
+        telegramChatId: '999',
+        webhookUrl: 'https://hooks.example.test/diff',
+        fetchImpl: async (url, init) => {
+          sent.push({ url, body: JSON.parse(init.body) });
+          return { ok: true, status: 200 };
+        }
+      }
+    );
+    assert.equal(alertRes.deliveries.length, 2);
+    assert.ok(alertRes.deliveries.every((d) => d.ok));
+    assert.equal(sent.length, 2);
+    assert.ok(sent[0].body.text.includes('v2.1.0 → v2.2.0'));
   });
 });
