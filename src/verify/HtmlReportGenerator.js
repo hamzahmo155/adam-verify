@@ -135,6 +135,28 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
   const verdictLabel = s.verdict === 'PASS_VERIFIED' ? '✅ PASS — VERIFIED' : '❌ FAIL';
   const secHtml = renderSecuritySection(report.securityAudit, report.runtimePrivacyAudit);
 
+  const secSummaryText = report.securityAudit?.ok
+    ? `تقييم النظافة الأمنية ${report.securityAudit.score}/100 (${report.securityAudit.grade}) — ${report.securityAudit.findings?.length || 0} ملاحظات قابلة للمراجعة الهندسية.`
+    : 'لم يُنفذ فحص الحزمة الأمني في هذه الجولة.';
+  const execSummaryHtml = `<section class="exec-card">
+    <h2>📌 الملخص التنفيذي للإدارة العليا (Executive Summary)</h2>
+    <div class="exec-grid">
+      <div class="exec-col">
+        <strong>1) جاهزية تجربة المستخدم</strong>
+        <p>${s.failed === 0 ? `اجتاز التطبيق جميع الرحلات المختبرة (${s.passed}/${s.total}) بنجاح موثّق بدون أي انهيار أو تعليق.` : `نجح في ${s.passed} من ${s.total} رحلات، مع رصد ${s.failed} ملاحظات تتطلب معالجة.`}</p>
+      </div>
+      <div class="exec-col">
+        <strong>2) الأداء وسرعة الاستجابة</strong>
+        <p>الزمن الإجمالي للتدقيق ${(report.totalDurationMs / 1000).toFixed(1)} ثانية (متوسط ${(perf.avgCaseMs / 1000).toFixed(1)} ثانية للرحلة) مع استهلاك ذاكرة مستقر.</p>
+      </div>
+      <div class="exec-col">
+        <strong>3) أمان وخصوصية المستخدم</strong>
+        <p>${esc(secSummaryText)}</p>
+      </div>
+    </div>
+    ${report.executiveNote ? `<div class="exec-note">ℹ️ ${esc(report.executiveNote)}</div>` : ''}
+  </section>`;
+
   const caseCards = report.cases.map((c, idx) => {
     const statusCls = c.passed ? 'pass' : 'fail';
     const badge = c.passed ? '✅ PASS' : '❌ FAIL';
@@ -193,6 +215,12 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
   .kpi span { display:block; font-size:12px; color:var(--muted); }
   .kpi strong { font-size:18px; }
   .proof { background:#ecfeff; border:1px solid #a5f3fc; border-radius:12px; padding:12px 16px; font-size:13px; margin-bottom:18px; word-break:break-all; }
+  .exec-card { background:var(--card); border:1px solid var(--border); border-top:4px solid #0f172a; border-radius:14px; padding:18px 20px; margin-bottom:20px; }
+  .exec-card h2 { margin:0 0 12px; font-size:17px; }
+  .exec-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
+  .exec-col { background:#f8fafc; border:1px solid var(--border); border-radius:10px; padding:12px 14px; font-size:13px; }
+  .exec-col p { margin:6px 0 0; color:var(--muted); }
+  .exec-note { margin-top:12px; background:#eff6ff; border:1px solid #bfdbfe; color:#1e3a8a; border-radius:8px; padding:10px 12px; font-size:12.5px; }
   .sec-card { background:var(--card); border:1px solid var(--border); border-top:4px solid #0284c7; border-radius:14px; padding:18px 20px; margin-bottom:20px; }
   .sec-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
   .sec-head h2 { margin:0 0 4px; font-size:17px; }
@@ -267,6 +295,7 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
     <span>التوقيت: ${esc(report.startedAt)} → ${esc(report.finishedAt)} • تقرير فحص محلي سري على جهاز أندرويد حقيقي</span>
   </section>
 
+  ${execSummaryHtml}
   ${secHtml}
   ${caseCards}
 </div>

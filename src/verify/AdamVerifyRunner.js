@@ -19,7 +19,7 @@ function sha256Text(text) {
   return createHash('sha256').update(String(text)).digest('hex');
 }
 
-export function evaluateCaseExpectations(testCase, result) {
+export function evaluateCaseExpectations(testCase, result, durationMs = null) {
   const failures = [];
   const expect = testCase.expect || { status: 'completed', verified: true };
 
@@ -52,6 +52,10 @@ export function evaluateCaseExpectations(testCase, result) {
     if (!resp.includes(expect.contains)) {
       failures.push(`response missing expected substring "${expect.contains}"`);
     }
+  }
+
+  if (Number.isFinite(expect.maxDurationMs) && Number.isFinite(durationMs) && durationMs > expect.maxDurationMs) {
+    failures.push(`SLA latency exceeded: ${durationMs}ms > max ${expect.maxDurationMs}ms`);
   }
 
   return {
@@ -247,7 +251,8 @@ export default class AdamVerifyRunner {
         }
       }
 
-      const evaluation = evaluateCaseExpectations(tc, response.body);
+      const caseDurationMs = Date.now() - caseStart;
+      const evaluation = evaluateCaseExpectations(tc, response.body, caseDurationMs);
       const record = {
         id: tc.id,
         title: tc.title || tc.id,
@@ -258,7 +263,7 @@ export default class AdamVerifyRunner {
         failures: evaluation.failures,
         httpStatus: response.httpStatus,
         transportError,
-        durationMs: Date.now() - caseStart,
+        durationMs: caseDurationMs,
         result: {
           status: response.body?.status || 'failed',
           verified: response.body?.verified === true,
@@ -303,6 +308,7 @@ export default class AdamVerifyRunner {
       suiteName: suite.name || 'ADAM Verify QA Suite',
       appUnderTest: suite.appUnderTest || 'Android Device',
       appPackage: suite.appPackage || null,
+      executiveNote: suite.executiveNote || null,
       securityAudit: securityAudit?.ok ? securityAudit : (securityAudit ? { ok: false, error: securityAudit.error || 'UNAVAILABLE' } : null),
       runtimePrivacyAudit,
       startedAt,
