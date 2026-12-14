@@ -20,7 +20,8 @@ import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { decodeBinaryAxml, auditNetworkSecurityConfig, readArscGlobalStrings, isBinaryAxml } from './BinaryAxmlDecoder.js';
 import { auditManifest } from './ManifestAuditor.js';
-import { analyzeDexBytecode } from './DexBytecodeAnalyzer.js';
+import { analyzeDexBytecode, isIgnoredCleartextHost } from './DexBytecodeAnalyzer.js';
+import { assertValidPackageName, assertSafeDevicePath, shellSingleQuote } from './SafeAdb.js';
 
 const EOCD_SIG = 0x06054b50;
 const CD_SIG = 0x02014b50;
@@ -220,6 +221,20 @@ const BYTECODE_FINDING_META = {
     title: 'تفعيل وصول WebView إلى ملفات الجهاز (setAllowFileAccess* = true)',
     impact: 'يسمح لكود JavaScript داخل WebView بقراءة ملفات تطبيق خاصة عند فتح روابط غير موثوقة.',
     recommendation: 'اضبط setAllowFileAccessFromFileURLs(false) وsetAllowUniversalAccessFromFileURLs(false) وقيّد الوصول بالملفات المحلية.'
+  },
+  WEBVIEW_TAINTED_URL: {
+    id: 'MASVS-CODE-WEBVIEW-TAINTED-URL',
+    severity: 'HIGH',
+    title: 'تمرير رابط غير موثوق من Intent/Uri مباشرة إلى WebView.loadUrl',
+    impact: 'يتيح لتطبيقات أو روابط خارجية تحميل صفحات عشوائية داخل سياق WebView الخاص بالتطبيق.',
+    recommendation: 'تحقق من مخطط الرابط (https فقط) واسم النطاق ضمن قائمة سماح صارمة قبل استدعاء loadUrl().'
+  },
+  PATH_TRAVERSAL: {
+    id: 'MASVS-STORAGE-PATH-TRAVERSAL',
+    severity: 'HIGH',
+    title: 'احتمال اجتياز مسار ملفات (Path Traversal: تدفق Intent/Uri غير موثوق إلى File)',
+    impact: 'قد يمكّن مدخلاً خارجياً مثل `../` من قراءة أو الكتابة فوق ملفات خاصة بالتطبيق.',
+    recommendation: 'استخدم getCanonicalPath() وتحقق من بقاء المسار داخل المجلد المصرّح به قبل فتح الملف.'
   },
   WEBVIEW_JS_BRIDGE: {
     id: 'MASVS-CODE-WEBVIEW-JS-BRIDGE',
@@ -523,7 +538,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
         let urlMatch;
         while ((urlMatch = TEXT_CLEARTEXT_URL_RE.exec(text)) !== null) {
           const host = String(urlMatch[1] || '').toLowerCase();
-          if (host && !IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
+          if (host && !isIgnoredCleartextHost(host, urlMatch[0])) {
             httpHosts.add(host);
           }
         }
@@ -707,32 +722,39 @@ export function mergeSplitApksMetadata(baseResult, splitEntries = []) {
 }
 
 export function analyzeInstalledPackageApk(packageName, options = {}) {
+  const safePkg = assertValidPackageName(packageName);
   const adb = options.adbExe || resolveAdb();
-  const pmOut = execFileSync(adb, ['shell', `pm path ${packageName}`], {
-    encoding: 'utf8',
-    timeout: 8000,
-    stdio: ['ignore', 'pipe', 'ignore']
-  });
+  let pmOut;
+  try {
+    pmOut = execFileSync(adb, ['shell', `pm path ${shellSingleQuote(safePkg)}`], {
+      encoding: 'utf8',
+      timeout: 8000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (err) {
+    throw new Error(`ADB_UNAVAILABLE_OR_PACKAGE_NOT_FOUND(${safePkg}): ${String(err?.stderr || err?.message || '').trim().slice(0, 120)}`);
+  }
   const apkLines = pmOut.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('package:')).map((l) => l.replace(/^package:/, '').trim());
-  const remoteBase = apkLines.find((p) => p.endsWith('/base.apk')) || apkLines[0];
-  if (!remoteBase) throw new Error(`APK_PATH_NOT_FOUND_FOR_${packageName}`);
-  const splitPaths = apkLines.filter((p) => p !== remoteBase);
+  const remoteBaseRaw = apkLines.find((p) => p.endsWith('/base.apk')) || apkLines[0];
+  if (!remoteBaseRaw) throw new Error(`APK_PATH_NOT_FOUND_FOR_${safePkg}`);
+  const remoteBase = assertSafeDevicePath(remoteBaseRaw);
+  const splitPaths = apkLines.filter((p) => p !== remoteBaseRaw).map((p) => assertSafeDevicePath(p));
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-apk-'));
-  const localApk = path.join(tmpDir, `${packageName}-base.apk`);
+  const localApk = path.join(tmpDir, `${safePkg}-base.apk`);
   try {
     execFileSync(adb, ['pull', remoteBase, localApk], {
       timeout: 30000,
       stdio: ['ignore', 'ignore', 'ignore']
     });
-    const baseResult = analyzeApkFile(localApk, { packageName });
+    const baseResult = analyzeApkFile(localApk, { packageName: safePkg });
 
     // Inspect Split APKs (e.g., split_config.arm64_v8a.apk) for true installed size & native ABIs
     const splitEntries = [];
     for (const sp of splitPaths) {
       let spSizeBytes = 0;
       try {
-        const statOut = execFileSync(adb, ['shell', `stat -c %s "${sp}"`], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        const statOut = execFileSync(adb, ['shell', `stat -c %s ${shellSingleQuote(sp)}`], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
         spSizeBytes = Number(statOut) || 0;
       } catch {}
       splitEntries.push({ path: sp, sizeBytes: spSizeBytes });

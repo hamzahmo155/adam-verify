@@ -1,25 +1,28 @@
 /**
- * DexBytecodeAnalyzer — pure Node.js Dalvik bytecode analysis (zero dependencies).
+ * DexBytecodeAnalyzer — pure Node.js Dalvik bytecode CFG + inter-procedural taint engine (zero dependencies).
  *
- * Parses DEX class_defs / class_data / code_items / static_values / field_ids, decodes the Dalvik
- * instruction stream, and performs conservative forward constant/taint propagation:
- *   1. Pass 0 (DEX-wide): collects compile-time constant fields from `static_values`, `<clinit>`,
- *      and `<init>` (handling outer/inner classes & Kotlin companion objects) plus 1-hop parameter
- *      sink summaries for `SecretKeySpec` helper methods.
- *   2. Pass 1 (per method): verifies argument values (e.g. `setAllowFileAccessFromFileURLs(true)`
- *      vs `(false)`, `Cipher.getInstance("AES/ECB/...")`, constant keys into `SecretKeySpec` directly
- *      or via a 1-hop helper, sensitive field/object logging, dynamic `Runtime.exec(String)`, etc.).
- *   3. Class-origin attribution separates `app` code from bundled `library` SDKs.
+ * Architecture:
+ *   - Pass 0 (DEX-wide): parses `class_defs`, `static_values`, `<clinit>`, `<init>` to populate
+ *     DEX-wide constant fields (`dexConstFields`) and summarizes 1-hop app helpers (`keySinks`,
+ *     `taintReturners`, `taintSinks`) across all classes in the DEX.
+ *   - Pass 1 (Basic-Block CFG + Fixed-Point Lattice Join): builds an explicit Control Flow Graph
+ *     per method, merges register states across branch joins (agreeing constants + may-taint union),
+ *     converges via a bounded worklist (<= 4 iterations/block), and emits findings on the final
+ *     converged pass only.
+ *   - Taint Tracking: propagates untrusted inputs (`Intent.getStringExtra/getData/parseUri`,
+ *     `Uri.getQueryParameter/getLastPathSegment/getPath`, `Bundle.getString`, `EditText.getText`)
+ *     across `StringBuilder`, `String`, `Uri`, and 1-hop app helpers into dangerous sinks
+ *     (`WebView.loadUrl`, `SQLiteDatabase.rawQuery/execSQL`, `Runtime.exec`, `File.<init>`).
  *
  * Documented limitations:
- *   - Intra-procedural + DEX-wide constant fields + 1-hop same-DEX key helper summaries.
- *   - Register state is conservatively cleared at branch targets; catch handlers are not modeled.
- *   - No array-element or multi-hop inter-procedural data flow.
- *   - Framework API names survive R8/ProGuard; class-origin attribution relies on `appPackage` +
- *     known library prefixes.
+ *   - 1-hop inter-procedural summaries within a single DEX (no cross-DEX or multi-hop call chains).
+ *   - Exception catch handlers and array-element indices are not modeled.
+ *   - Native `.so`, Dart AOT (Flutter), and Hermes `.hbc` (React Native) binaries are not analyzed.
+ *   - Heavily R8-obfuscated release APKs (`-repackageclasses`) can blend repackaged SDKs with app code.
  */
 
 const MAX_INSNS_PER_METHOD = 120000;
+const MAX_CFG_ITERATIONS_PER_BLOCK = 4;
 
 const OP_LEN = (() => {
   const t = new Uint8Array(256).fill(1);
@@ -53,7 +56,9 @@ const LIBRARY_PREFIXES = [
   'Lcom/google/android/exoplayer', 'Lcom/google/crypto/', 'Lcom/google/mlkit/', 'Lcom/google/zxing/',
   'Lcom/facebook/', 'Lcom/squareup/', 'Lokhttp3/', 'Lokio/', 'Lretrofit2/', 'Lcom/bumptech/',
   'Lio/reactivex/', 'Lorg/apache/', 'Lorg/jetbrains/', 'Lorg/bouncycastle/', 'Lorg/conscrypt/',
-  'Lorg/chromium/', 'Lorg/json/', 'Lorg/slf4j/', 'Lorg/greenrobot/', 'Lorg/intellij/', 'Lorg/xmlpull/', 'Lorg/joda/',
+  'Lorg/spongycastle/', 'Lorg/chromium/', 'Lorg/json/', 'Lorg/slf4j/', 'Lorg/greenrobot/',
+  'Lorg/intellij/', 'Lorg/xmlpull/', 'Lorg/joda/', 'Lorg/threeten/', 'Lorg/jsoup/', 'Lorg/kxml2/',
+  'Lorg/tukaani/', 'Lcom/rometools/', 'Lnet/sf/',
   'Lcom/airbnb/', 'Lcom/appsflyer/', 'Lcom/adjust/', 'Lcom/braze/', 'Lcom/unity3d/', 'Lcom/huawei/',
   'Lcom/amazonaws/', 'Lcom/stripe/', 'Lio/sentry/', 'Lcom/crashlytics/', 'Lcom/mixpanel/',
   'Lcom/segment/', 'Lcom/onesignal/', 'Lio/flutter/', 'Lcom/reactnativecommunity/', 'Lcom/fasterxml/',
@@ -62,17 +67,65 @@ const LIBRARY_PREFIXES = [
   'Lcom/moengage/', 'Lcom/amplitude/', 'Lcom/branch/', 'Lcom/bugsnag/', 'Lcom/instabug/'
 ];
 
-// Carefully bounded so words like "author", "authority", "spinner", "pinning" do NOT match.
 const SENSITIVE_TEXT_RE = /pass(?:word|wd)|secret|credential|api[_ -]?key|access[_ -]?key|private[_ -]?key|auth[_ -]?(?:token|key|header)|\b(?:pwd|otp|cvv|token)\b/i;
 const SENSITIVE_IDENT_RE = /pass(?:word|wd)|secret|cred(?:ential)?|api_?key|access_?key|private_?key|auth_?token|login_?data|^(?:pwd|pin|otp|cvv|token)$/i;
 
 const CLEARTEXT_URL_RE = /^http:\/\/([a-z0-9.-]+\.[a-z]{2,})(?:\/|$|:)/i;
+const NON_NETWORK_URI_PATH_RE = /\/(?:dtds?|xmlns|ns|licenses?|profile|schemas?|spec)\b/i;
 const IGNORED_HTTP_HOSTS = new Set([
   'schemas.android.com', 'schemas.openxmlformats.org', 'schemas.microsoft.com',
   'www.w3.org', 'xml.org', 'ns.adobe.com', 'purl.org', 'example.com', 'example.org',
-  'localhost', '127.0.0.1', 'apache.org', 'www.apache.org', 'opensource.org',
+  'www.example.com', 'localhost', '127.0.0.1', 'apache.org', 'www.apache.org', 'opensource.org',
   'creativecommons.org', 'xmlpull.org', 'java.sun.com', 'jcp.org', 'schema.org',
-  'plus.google.com', 'www.google.com', 'www.google-analytics.com'
+  'plus.google.com', 'www.google.com', 'www.google-analytics.com',
+  'microformats.org', 'www.gnu.org', 'www.unicode.org', 'www.ccil.org',
+  'javax.xml.xmlconstants', 'www.itunes.com', 'podlove.org', 'calendarserver.org',
+  'mozilla.org', 'pictogrammers.com', 'github.com', 'code.google.com', 'www.webrtc.org',
+  'psdev.de', 'apple.com', 'search.yahoo.com'
+]);
+
+const TAINT_SOURCES = new Map([
+  ['Landroid/content/Intent;->getStringExtra', 'Intent.getStringExtra'],
+  ['Landroid/content/Intent;->getCharSequenceExtra', 'Intent.getCharSequenceExtra'],
+  ['Landroid/content/Intent;->getData', 'Intent.getData'],
+  ['Landroid/content/Intent;->getDataString', 'Intent.getDataString'],
+  ['Landroid/content/Intent;->getExtras', 'Intent.getExtras'],
+  ['Landroid/content/Intent;->getParcelableExtra', 'Intent.getParcelableExtra'],
+  ['Landroid/content/Intent;->getSerializableExtra', 'Intent.getSerializableExtra'],
+  ['Landroid/content/Intent;->parseUri', 'Intent.parseUri'],
+  ['Landroid/net/Uri;->getQueryParameter', 'Uri.getQueryParameter'],
+  ['Landroid/net/Uri;->getLastPathSegment', 'Uri.getLastPathSegment'],
+  ['Landroid/net/Uri;->getPath', 'Uri.getPath'],
+  ['Landroid/net/Uri;->getEncodedPath', 'Uri.getEncodedPath'],
+  ['Landroid/net/Uri;->getFragment', 'Uri.getFragment'],
+  ['Landroid/os/Bundle;->getString', 'Bundle.getString'],
+  ['Landroid/os/Bundle;->getCharSequence', 'Bundle.getCharSequence'],
+  ['Landroid/os/Bundle;->get', 'Bundle.get'],
+  ['Landroid/widget/EditText;->getText', 'EditText.getText'],
+  ['Landroid/widget/TextView;->getText', 'TextView.getText'],
+  ['Landroidx/appcompat/widget/AppCompatEditText;->getText', 'AppCompatEditText.getText'],
+  ['Lcom/google/android/material/textfield/TextInputEditText;->getText', 'TextInputEditText.getText']
+]);
+
+const TAINT_PROPAGATORS_RECV = new Set([
+  'Ljava/lang/Object;->toString',
+  'Ljava/lang/CharSequence;->toString',
+  'Landroid/text/Editable;->toString',
+  'Landroid/net/Uri;->toString',
+  'Ljava/lang/String;->trim',
+  'Ljava/lang/String;->toLowerCase',
+  'Ljava/lang/String;->toUpperCase',
+  'Ljava/lang/String;->replace',
+  'Ljava/lang/String;->substring',
+  'Ljava/lang/String;->concat',
+  'Ljava/lang/String;->getBytes'
+]);
+
+const TAINT_PROPAGATORS_ARG0 = new Set([
+  'Landroid/net/Uri;->parse',
+  'Ljava/lang/String;->valueOf',
+  'Ljava/lang/String;->format',
+  'Ljava/net/URLDecoder;->decode'
 ]);
 
 function readUleb(buf, pos) {
@@ -122,10 +175,73 @@ function simpleClassName(desc) {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+export function isIgnoredCleartextHost(host, fullUrl = '') {
+  if (!host) return true;
+  const h = host.toLowerCase();
+  if (IGNORED_HTTP_HOSTS.has(h)) return true;
+  if (h.endsWith('.android.com') || h.endsWith('.w3.org') || h.endsWith('.apache.org') ||
+      h.endsWith('.googlecode.com') || h.endsWith('.sourceforge.net') || h.endsWith('.gnu.org') ||
+      h.endsWith('.xml.org') || h.endsWith('.example.com')) {
+    return true;
+  }
+  if (fullUrl && NON_NETWORK_URI_PATH_RE.test(fullUrl)) return true;
+  return false;
+}
+
 export function isLibraryClass(desc, appPackagePath) {
   if (appPackagePath && desc.startsWith(`L${appPackagePath}/`)) return false;
   for (const p of LIBRARY_PREFIXES) if (desc.startsWith(p)) return true;
   return false;
+}
+
+function valEquals(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.k === b.k && a.v === b.v && Boolean(a.taint) === Boolean(b.taint) &&
+    Boolean(a.sensitive) === Boolean(b.sensitive) && Boolean(a.httpPrefix) === Boolean(b.httpPrefix);
+}
+
+function joinVal(a, b) {
+  if (!a || !b) {
+    // May-taint union across branches: preserve taint even if only one predecessor tainted the register
+    const t = a?.taint ? a : (b?.taint ? b : null);
+    if (t) return { k: 'taint', taint: true, source: t.source, sensitive: Boolean(a?.sensitive || b?.sensitive) };
+    return null;
+  }
+  if (valEquals(a, b)) return a;
+  if (a.taint || b.taint) {
+    return {
+      k: 'taint',
+      taint: true,
+      source: a.source || b.source || 'tainted',
+      sensitive: Boolean(a.sensitive || b.sensitive)
+    };
+  }
+  if (a.sensitive && b.sensitive) return { k: 'dyn', sensitive: true };
+  return null;
+}
+
+function mergeRegMaps(targetMap, incomingMap) {
+  if (!targetMap) {
+    const copy = new Map();
+    for (const [r, v] of incomingMap.entries()) {
+      copy.set(r, v?.k === 'sb' ? { ...v } : v);
+    }
+    return { map: copy, changed: true };
+  }
+  let changed = false;
+  const keys = new Set([...targetMap.keys(), ...incomingMap.keys()]);
+  for (const r of keys) {
+    const prev = targetMap.get(r) || null;
+    const inc = incomingMap.get(r) || null;
+    const merged = joinVal(prev, inc);
+    if (!valEquals(prev, merged)) {
+      if (merged) targetMap.set(r, merged);
+      else targetMap.delete(r);
+      changed = true;
+    }
+  }
+  return { map: targetMap, changed };
 }
 
 export function analyzeDexBytecode(buf, options = {}) {
@@ -133,7 +249,7 @@ export function analyzeDexBytecode(buf, options = {}) {
   const out = {
     ok: false,
     error: null,
-    stats: { classes: 0, appClasses: 0, libraryClasses: 0, shortNamedClasses: 0, methodsAnalyzed: 0, instructions: 0, methodsSkipped: 0 },
+    stats: { classes: 0, appClasses: 0, libraryClasses: 0, shortNamedClasses: 0, methodsAnalyzed: 0, cfgBlocks: 0, instructions: 0, methodsSkipped: 0 },
     findings: [],
     appCleartextHosts: []
   };
@@ -211,9 +327,9 @@ export function analyzeDexBytecode(buf, options = {}) {
     const methodRef = (i) => {
       let m = methodCache.get(i);
       if (m) return m;
-      if (i >= methodsN) return { cls: '', name: '', sig: '', paramTypes: [], key: '' };
+      if (i >= methodsN) return { idx: i, cls: '', name: '', sig: '', paramTypes: [], key: '' };
       const base = methodsOff + i * 8;
-      if (base + 8 > buf.length) return { cls: '', name: '', sig: '', paramTypes: [], key: '' };
+      if (base + 8 > buf.length) return { idx: i, cls: '', name: '', sig: '', paramTypes: [], key: '' };
       const cls = typeDesc(buf.readUInt16LE(base));
       const pinfo = protoInfo(buf.readUInt16LE(base + 2));
       const name = str(buf.readUInt32LE(base + 4));
@@ -231,13 +347,15 @@ export function analyzeDexBytecode(buf, options = {}) {
       return list;
     };
 
-    const dexConstFields = new Map(); // fieldIdx -> { k: 'str' | 'constbytes' | 'constarr', ... }
-    const keySinks = new Map();       // methodIdx -> Set<declaredParamIdx>
+    const dexConstFields = new Map();
+    const keySinks = new Map();       // methodIdx -> Set<paramIdx>
+    const taintReturners = new Map(); // methodIdx -> sourceLabel
+    const taintSinks = new Map();     // methodIdx -> Array<{ paramIdx, rule, severity, detail }>
     const appCleartextHostSet = new Set();
     const add = (f) => out.findings.push(f);
     const parsedClasses = [];
 
-    // -------- Pass 0: parse class headers, static_values, and prepare method lists --------
+    // -------- Pass 0a: class headers & static_values --------
     for (let c = 0; c < classesN; c++) {
       const cb = classesOff + c * 32;
       const clsDesc = typeDesc(buf.readUInt32LE(cb));
@@ -245,7 +363,7 @@ export function analyzeDexBytecode(buf, options = {}) {
       const classDataOff = buf.readUInt32LE(cb + 24);
       const staticValuesOff = buf.readUInt32LE(cb + 28);
       out.stats.classes++;
-      if (/^L[a-z]{1,2}\//.test(clsDesc)) out.stats.shortNamedClasses++;
+      if (/^L[a-z]{1,2}\//.test(clsDesc) || /^L[a-z0-9]{1,4};$/.test(clsDesc)) out.stats.shortNamedClasses++;
       const isLib = isLibraryClass(clsDesc, appPackagePath);
       if (isLib) out.stats.libraryClasses++;
       else out.stats.appClasses++;
@@ -258,13 +376,14 @@ export function analyzeDexBytecode(buf, options = {}) {
       r = readUleb(buf, p); const directN = r.value; p = r.next;
       r = readUleb(buf, p); const virtN = r.value; p = r.next;
 
-      const staticFieldIds = [];
-      let fieldIdx = 0;
       const maxEntries = Math.min(buf.length - p, 65536);
       const safeStaticN = Math.min(staticN, maxEntries);
       const safeInstN = Math.min(instN, maxEntries);
       const safeDirectN = Math.min(directN, maxEntries);
       const safeVirtN = Math.min(virtN, maxEntries);
+
+      const staticFieldIds = [];
+      let fieldIdx = 0;
       for (let k = 0; k < safeStaticN && p < buf.length; k++) {
         r = readUleb(buf, p); fieldIdx += r.value; p = r.next;
         r = readUleb(buf, p); p = r.next;
@@ -297,22 +416,22 @@ export function analyzeDexBytecode(buf, options = {}) {
       });
     }
 
-    // -------- Pass 0b: harvest DEX-wide constant fields from <clinit>/<init> & 1-hop keySinks --------
+    // -------- Pass 0b: harvest DEX-wide constant fields + 1-hop inter-procedural summaries --------
     for (const cls of parsedClasses) {
       for (const m of cls.methods) {
         const insnsSize = buf.readUInt32LE(m.codeOff + 12);
         const insnsBase = m.codeOff + 16;
         if (insnsSize === 0 || insnsSize > MAX_INSNS_PER_METHOD || insnsBase + insnsSize * 2 > buf.length) continue;
         if (m.mref.name === '<clinit>' || m.mref.name === '<init>') {
-          harvestInitFields(buf, m.codeOff, insnsBase, insnsSize, { str, methodRef, dexConstFields });
+          harvestInitFields(buf, insnsBase, insnsSize, { str, methodRef, dexConstFields });
         }
         if (cls.origin === 'app') {
-          harvestKeySinks(buf, m.codeOff, insnsBase, insnsSize, m, { methodRef, keySinks });
+          harvestMethodSummaries(buf, m.codeOff, insnsBase, insnsSize, m, { methodRef, keySinks, taintReturners, taintSinks });
         }
       }
     }
 
-    // -------- Pass 1: full method analysis with populated DEX-wide constFields & keySinks --------
+    // -------- Pass 1: CFG fixed-point analysis per method --------
     for (const cls of parsedClasses) {
       const { clsDesc, origin, implTrust, implHost, methods } = cls;
       for (const m of methods) {
@@ -340,9 +459,9 @@ export function analyzeDexBytecode(buf, options = {}) {
         }
 
         out.stats.methodsAnalyzed++;
-        scanMethod(buf, insnsBase, insnsSize, {
+        analyzeMethodCfg(buf, insnsBase, insnsSize, {
           clsDesc, origin, mref, methodRef, str, fieldName, typeDesc, add, out,
-          dexConstFields, keySinks, appCleartextHostSet
+          dexConstFields, keySinks, taintReturners, taintSinks, appCleartextHostSet
         });
       }
     }
@@ -374,29 +493,86 @@ function decodeInstructionStarts(buf, base, size) {
         const count = (u16(pc + 2) | (u16(pc + 3) << 16)) >>> 0;
         len = 4 + Math.floor((elemW * count + 1) / 2);
       } else len = 1;
-      starts.push({ pc, op: -1, len });
+      starts.push({ pc, op: -1, len, branchTargets: null, fallsThrough: true });
       pc += Math.max(1, len);
       continue;
     }
     len = OP_LEN[op];
     if (pc + len > size) break;
-    if (op === 0x28) targets.add(pc + ((w >> 8) << 24 >> 24));
-    else if (op === 0x29) targets.add(pc + s16(pc + 1));
-    else if (op === 0x2a) targets.add(pc + s32(pc + 1));
-    else if (op >= 0x32 && op <= 0x3d) targets.add(pc + s16(pc + 1));
-    else if (op === 0x2b || op === 0x2c) {
+    let branchTargets = null;
+    let fallsThrough = true;
+    if (op >= 0x0e && op <= 0x11) {
+      fallsThrough = false;
+    } else if (op === 0x27) {
+      fallsThrough = false;
+    } else if (op === 0x28) {
+      const t = pc + ((w >> 8) << 24 >> 24);
+      targets.add(t); branchTargets = [t]; fallsThrough = false;
+    } else if (op === 0x29) {
+      const t = pc + s16(pc + 1);
+      targets.add(t); branchTargets = [t]; fallsThrough = false;
+    } else if (op === 0x2a) {
+      const t = pc + s32(pc + 1);
+      targets.add(t); branchTargets = [t]; fallsThrough = false;
+    } else if (op >= 0x32 && op <= 0x3d) {
+      const t = pc + s16(pc + 1);
+      targets.add(t); branchTargets = [t]; fallsThrough = true;
+    } else if (op === 0x2b || op === 0x2c) {
       const pay = pc + s32(pc + 1);
+      const swTargets = [];
       if (pay >= 0 && pay + 3 < size) {
         const n = Math.min(u16(pay + 1), 4096);
         const tOff = op === 0x2b ? pay + 4 : pay + 2 + n * 2;
-        for (let k = 0; k < n && tOff + k * 2 + 1 < size; k++) targets.add(pc + s32(tOff + k * 2));
-        targets.add(pc + 3);
+        for (let k = 0; k < n && tOff + k * 2 + 1 < size; k++) {
+          const t = pc + s32(tOff + k * 2);
+          targets.add(t); swTargets.push(t);
+        }
       }
+      targets.add(pc + 3);
+      branchTargets = swTargets;
+      fallsThrough = true;
     }
-    starts.push({ pc, op, len });
+    starts.push({ pc, op, len, branchTargets, fallsThrough });
     pc += len;
   }
   return { starts, targets };
+}
+
+function buildBasicBlocks(starts, targets) {
+  if (!starts.length) return [];
+  const leaders = new Set([starts[0].pc]);
+  for (let i = 0; i < starts.length; i++) {
+    const ins = starts[i];
+    if (targets.has(ins.pc)) leaders.add(ins.pc);
+    if ((ins.branchTargets || !ins.fallsThrough) && i + 1 < starts.length) {
+      leaders.add(starts[i + 1].pc);
+    }
+  }
+  const blocks = [];
+  const pcToBlock = new Map();
+  let cur = null;
+  for (const ins of starts) {
+    if (leaders.has(ins.pc)) {
+      cur = { id: blocks.length, startPc: ins.pc, insns: [], succs: [] };
+      blocks.push(cur);
+      pcToBlock.set(ins.pc, cur.id);
+    }
+    cur.insns.push(ins);
+  }
+  for (let b = 0; b < blocks.length; b++) {
+    const blk = blocks[b];
+    const last = blk.insns[blk.insns.length - 1];
+    const succSet = new Set();
+    if (last.fallsThrough && b + 1 < blocks.length) succSet.add(b + 1);
+    if (last.branchTargets) {
+      for (const tPc of last.branchTargets) {
+        const tid = pcToBlock.get(tPc);
+        if (tid !== undefined) succSet.add(tid);
+      }
+    }
+    blk.succs = [...succSet];
+  }
+  return blocks;
 }
 
 function decodeInvokeRegs(buf, base, pc, op) {
@@ -417,7 +593,7 @@ function decodeInvokeRegs(buf, base, pc, op) {
   return args;
 }
 
-function harvestInitFields(buf, _codeOff, base, size, { str, methodRef, dexConstFields }) {
+function harvestInitFields(buf, base, size, { str, methodRef, dexConstFields }) {
   const u16 = (unit) => buf.readUInt16LE(base + unit * 2);
   const { starts, targets } = decodeInstructionStarts(buf, base, size);
   let regs = new Map();
@@ -455,7 +631,13 @@ function harvestInitFields(buf, _codeOff, base, size, { str, methodRef, dexConst
   }
 }
 
-function harvestKeySinks(buf, codeOff, base, size, m, { methodRef, keySinks }) {
+/**
+ * Pass 0b: summarizes 1-hop inter-procedural dataflow for each app method:
+ *  - keySinks: parameter -> SecretKeySpec.<init>
+ *  - taintSinks: parameter -> WebView.loadUrl / SQLiteDatabase.rawQuery|execSQL / Runtime.exec / File.<init>
+ *  - taintReturners: taint source -> return-object
+ */
+function harvestMethodSummaries(buf, codeOff, base, size, m, { methodRef, keySinks, taintReturners, taintSinks }) {
   const registersSize = buf.readUInt16LE(codeOff);
   const insSize = buf.readUInt16LE(codeOff + 2);
   const isStatic = (m.accessFlags & 0x0008) !== 0;
@@ -464,82 +646,154 @@ function harvestKeySinks(buf, codeOff, base, size, m, { methodRef, keySinks }) {
   let slot = p0 + (isStatic ? 0 : 1);
   for (let i = 0; i < m.mref.paramTypes.length; i++) {
     const pt = m.mref.paramTypes[i];
-    if (pt === '[B' || pt === 'Ljava/lang/String;') paramRegs.set(slot, i);
+    paramRegs.set(slot, { kind: 'param', idx: i });
     slot += (pt === 'J' || pt === 'D') ? 2 : 1;
   }
-  if (paramRegs.size === 0) return;
 
   const u16 = (unit) => buf.readUInt16LE(base + unit * 2);
   const { starts } = decodeInstructionStarts(buf, base, size);
-  const regs = new Map([...paramRegs.entries()].map(([r, idx]) => [r, idx]));
-  let lastInvokeParam = null;
+  const regs = new Map(paramRegs);
+  let lastInvoke = null;
+  const addSink = (paramIdx, rule, severity, detail) => {
+    if (!taintSinks.has(m.methodIdx)) taintSinks.set(m.methodIdx, []);
+    const list = taintSinks.get(m.methodIdx);
+    if (!list.some((x) => x.paramIdx === paramIdx && x.rule === rule)) {
+      list.push({ paramIdx, rule, severity, detail });
+    }
+  };
+
   for (const ins of starts) {
     const { pc, op } = ins;
     if (op < 0) continue;
     const w = u16(pc);
     const A8 = (w >> 8) & 0xff, A4 = (w >> 8) & 0xf, B4 = (w >> 12) & 0xf;
+    if (op === 0x11) { // return-object vAA
+      const rv = regs.get(A8);
+      if (rv?.kind === 'taint' && !taintReturners.has(m.methodIdx)) taintReturners.set(m.methodIdx, rv.source);
+      continue;
+    }
     if ((op >= 0x6e && op <= 0x72) || (op >= 0x74 && op <= 0x78)) {
       const callee = methodRef(u16(pc + 1));
       const args = decodeInvokeRegs(buf, base, pc, op);
-      const calleeStatic = op === 0x71 || op === 0x77;
-      if (callee.key === 'Ljavax/crypto/spec/SecretKeySpec;-><init>') {
-        const keyReg = args[1];
-        if (regs.has(keyReg)) {
+      const cStatic = op === 0x71 || op === 0x77;
+      const recv = cStatic ? null : regs.get(args[0]);
+      const a0 = regs.get(args[cStatic ? 0 : 1]);
+      const a1 = regs.get(args[cStatic ? 1 : 2]);
+      let nextRes = null;
+
+      if (TAINT_SOURCES.has(callee.key)) {
+        nextRes = { kind: 'taint', source: TAINT_SOURCES.get(callee.key) };
+      } else if (callee.key === 'Ljavax/crypto/spec/SecretKeySpec;-><init>') {
+        if (a0?.kind === 'param') {
           if (!keySinks.has(m.methodIdx)) keySinks.set(m.methodIdx, new Set());
-          keySinks.get(m.methodIdx).add(regs.get(keyReg));
+          keySinks.get(m.methodIdx).add(a0.idx);
         }
-      } else if (callee.key === 'Ljava/lang/String;->getBytes' && !calleeStatic && regs.has(args[0])) {
-        lastInvokeParam = regs.get(args[0]);
-        continue;
+      } else if (callee.key === 'Landroid/webkit/WebView;->loadUrl' || callee.key === 'Landroid/webkit/WebView;->loadDataWithBaseURL') {
+        const targetArg = callee.name === 'loadDataWithBaseURL' ? (a0?.kind === 'param' ? a0 : a1) : a0;
+        if (targetArg?.kind === 'param') addSink(targetArg.idx, 'WEBVIEW_TAINTED_URL', 'HIGH', `Tainted input passed via ${m.mref.name}() into WebView.${callee.name}`);
+      } else if ((callee.key === 'Landroid/database/sqlite/SQLiteDatabase;->rawQuery' || callee.key === 'Landroid/database/sqlite/SQLiteDatabase;->execSQL') && a0?.kind === 'param') {
+        addSink(a0.idx, 'SQL_INJECTION', 'HIGH', `Tainted SQL parameter passed via ${m.mref.name}() into ${callee.name}`);
+      } else if (callee.key === 'Ljava/lang/Runtime;->exec' && callee.sig.startsWith('(Ljava/lang/String;)') && a0?.kind === 'param') {
+        addSink(a0.idx, 'COMMAND_EXEC', 'HIGH', `Tainted command passed via ${m.mref.name}() into Runtime.exec`);
+      } else if (callee.key === 'Ljava/io/File;-><init>') {
+        if (callee.paramTypes.length === 2 && a1?.kind === 'param') {
+          addSink(a1.idx, 'PATH_TRAVERSAL', 'HIGH', `Tainted child path passed via ${m.mref.name}() into File(parent, child)`);
+        }
+      } else if (callee.key === 'Ljava/lang/StringBuilder;->append') {
+        const propagated = a0 || recv;
+        if (propagated && !cStatic && args[0] !== undefined) regs.set(args[0], propagated);
+        nextRes = propagated;
+      } else if (callee.key === 'Ljava/lang/StringBuilder;->toString' && recv) {
+        nextRes = recv;
+      } else if (TAINT_PROPAGATORS_RECV.has(callee.key) && recv) {
+        nextRes = recv;
+      } else if (TAINT_PROPAGATORS_ARG0.has(callee.key) && a0) {
+        nextRes = a0;
       }
-      lastInvokeParam = null;
+      lastInvoke = nextRes;
     } else if (op === 0x07) {
       if (regs.has(B4)) regs.set(A4, regs.get(B4)); else regs.delete(A4);
     } else if (op === 0x08) {
       const src = u16(pc + 1);
       if (regs.has(src)) regs.set(A8, regs.get(src)); else regs.delete(A8);
     } else if (op === 0x0c) {
-      if (lastInvokeParam !== null) regs.set(A8, lastInvokeParam); else regs.delete(A8);
-      lastInvokeParam = null;
+      if (lastInvoke) regs.set(A8, lastInvoke); else regs.delete(A8);
+      lastInvoke = null;
     }
   }
 }
 
-function scanMethod(buf, base, size, ctx) {
-  const { clsDesc, origin, mref, methodRef, str, fieldName, typeDesc, add, out, dexConstFields, keySinks, appCleartextHostSet } = ctx;
+function analyzeMethodCfg(buf, base, size, ctx) {
+  const { starts, targets } = decodeInstructionStarts(buf, base, size);
+  const blocks = buildBasicBlocks(starts, targets);
+  if (!blocks.length) return;
+  ctx.out.stats.cfgBlocks += blocks.length;
+
+  const inState = new Array(blocks.length).fill(null);
+  const visits = new Uint8Array(blocks.length);
+  inState[0] = new Map();
+  const queue = [0];
+
+  // Phase A: bounded fixed-point worklist over basic blocks (no findings emitted yet)
+  while (queue.length > 0) {
+    const bId = queue.shift();
+    if (visits[bId] >= MAX_CFG_ITERATIONS_PER_BLOCK) continue;
+    visits[bId]++;
+    const startMap = new Map();
+    for (const [r, v] of (inState[bId] || new Map()).entries()) {
+      startMap.set(r, v?.k === 'sb' ? { ...v } : v);
+    }
+    const outMap = simulateBlock(buf, base, blocks[bId].insns, startMap, ctx, false);
+    for (const sId of blocks[bId].succs) {
+      const merged = mergeRegMaps(inState[sId], outMap);
+      inState[sId] = merged.map;
+      if (merged.changed && visits[sId] < MAX_CFG_ITERATIONS_PER_BLOCK) {
+        queue.push(sId);
+      }
+    }
+  }
+
+  // Phase B: final converged pass over every block — emit deduplicated findings once
+  for (let b = 0; b < blocks.length; b++) {
+    const startMap = new Map();
+    for (const [r, v] of (inState[b] || new Map()).entries()) {
+      startMap.set(r, v?.k === 'sb' ? { ...v } : v);
+    }
+    simulateBlock(buf, base, blocks[b].insns, startMap, ctx, true);
+  }
+}
+
+function simulateBlock(buf, base, insns, regs, ctx, emitFindings) {
+  const { clsDesc, origin, mref, methodRef, str, fieldName, typeDesc, add, out, dexConstFields, keySinks, taintReturners, taintSinks, appCleartextHostSet } = ctx;
   const u16 = (unit) => buf.readUInt16LE(base + unit * 2);
   const s16 = (unit) => buf.readInt16LE(base + unit * 2);
   const s32 = (unit) => buf.readInt32LE(base + unit * 2);
 
-  const { starts, targets } = decodeInstructionStarts(buf, base, size);
-
-  let regs = new Map();
   let lastInvoke = null;
   const setReg = (r, v) => { if (v) regs.set(r, v); else regs.delete(r); };
   const clear2 = (r) => { regs.delete(r); regs.delete(r + 1); };
-  const found = (rule, detail, extra = {}) => add({ rule, origin, cls: clsDesc, method: mref.name, detail, ...extra });
+  const found = (rule, detail, extra = {}) => {
+    if (emitFindings) add({ rule, origin, cls: clsDesc, method: mref.name, detail, ...extra });
+  };
 
   const recordConstStr = (reg, value) => {
     const entry = { k: 'str', v: value };
-    if (origin === 'app' && value.startsWith('http://')) {
-      if (value.length <= 200) {
-        const um = CLEARTEXT_URL_RE.exec(value);
-        if (um) {
-          const host = um[1].toLowerCase();
-          if (!IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
-            appCleartextHostSet.add(host);
-          }
-        } else if (value === 'http://' || /^http:\/\/[:/?]?$/.test(value)) {
-          entry.httpPrefix = true;
-        }
+    if (emitFindings && origin === 'app' && value.startsWith('http://') && value.length <= 200) {
+      const um = CLEARTEXT_URL_RE.exec(value);
+      if (um) {
+        const host = um[1].toLowerCase();
+        if (!isIgnoredCleartextHost(host, value)) appCleartextHostSet.add(host);
+      } else if (value === 'http://' || /^http:\/\/[:/?]?$/.test(value)) {
+        entry.httpPrefix = true;
       }
+    } else if (origin === 'app' && (value === 'http://' || /^http:\/\/[:/?]?$/.test(value))) {
+      entry.httpPrefix = true;
     }
     setReg(reg, entry);
   };
 
-  for (const ins of starts) {
-    out.stats.instructions++;
-    if (targets.has(ins.pc)) { regs = new Map(); lastInvoke = null; }
+  for (const ins of insns) {
+    if (emitFindings) out.stats.instructions++;
     const { pc, op } = ins;
     if (op < 0) continue;
     const w = u16(pc);
@@ -557,7 +811,7 @@ function scanMethod(buf, base, size, ctx) {
       const recv = isStatic ? null : regs.get(args[0]);
       let result = null;
 
-      // 1-hop same-DEX key helper check
+      // 1-hop inter-procedural key helper sink
       const sinkParams = keySinks.get(mIdx);
       if (sinkParams) {
         for (const pIdx of sinkParams) {
@@ -567,6 +821,27 @@ function scanMethod(buf, base, size, ctx) {
             break;
           }
         }
+      }
+
+      // 1-hop inter-procedural taint sinks
+      const tSinks = taintSinks.get(mIdx);
+      if (tSinks) {
+        for (const ts of tSinks) {
+          const v = val(ts.paramIdx);
+          if (v?.taint) {
+            found(ts.rule, `${ts.detail} [source=${v.source || 'untrusted'}]`, { severity: ts.severity });
+          }
+        }
+      }
+
+      // 1-hop inter-procedural taint returners
+      if (taintReturners.has(mIdx)) {
+        result = { k: 'taint', taint: true, source: `${m.name}->${taintReturners.get(mIdx)}` };
+      }
+
+      // Built-in taint sources
+      if (TAINT_SOURCES.has(m.key)) {
+        result = { k: 'taint', taint: true, source: TAINT_SOURCES.get(m.key) };
       }
 
       switch (m.key) {
@@ -580,6 +855,13 @@ function scanMethod(buf, base, size, ctx) {
         case 'Landroid/webkit/WebSettings;->setAllowFileAccess': {
           const v = val(0);
           if (v?.k === 'int' && v.v !== 0) found('WEBVIEW_FILE_ACCESS', 'setAllowFileAccess(true)', { severity: 'LOW' });
+          break;
+        }
+        case 'Landroid/webkit/WebView;->loadUrl':
+        case 'Landroid/webkit/WebView;->loadDataWithBaseURL': {
+          const v0 = val(0); const v1 = val(1);
+          const tainted = v0?.taint ? v0 : (m.name === 'loadDataWithBaseURL' && v1?.taint ? v1 : null);
+          if (tainted) found('WEBVIEW_TAINTED_URL', `Untrusted ${tainted.source} flows into WebView.${m.name}()`, { severity: 'HIGH' });
           break;
         }
         case 'Landroid/webkit/WebView;->addJavascriptInterface':
@@ -606,7 +888,11 @@ function scanMethod(buf, base, size, ctx) {
         case 'Ljava/lang/Runtime;->exec': {
           if (m.sig.startsWith('(Ljava/lang/String;)')) {
             const v = val(0);
-            if (!v || v.k !== 'str') found('COMMAND_EXEC', 'Runtime.exec(String) with a non-constant command', { severity: 'MEDIUM' });
+            if (v?.taint) {
+              found('COMMAND_EXEC', `Tainted ${v.source} flows into Runtime.exec(String)`, { severity: 'HIGH' });
+            } else if ((!v || v.k !== 'str') && !(v?.k === 'dyn' && v.isLogcat)) {
+              found('COMMAND_EXEC', 'Runtime.exec(String) with a non-constant command', { severity: 'MEDIUM' });
+            }
           }
           break;
         }
@@ -614,7 +900,21 @@ function scanMethod(buf, base, size, ctx) {
         case 'Landroid/database/sqlite/SQLiteDatabase;->execSQL': {
           if (mref.name !== 'onCreate' && mref.name !== 'onUpgrade' && mref.name !== 'onDowngrade' && mref.name !== 'onOpen') {
             const v = val(0);
-            if (v?.k === 'dyn') found('SQL_INJECTION', `${m.name} with a concatenated SQL string`, { severity: 'MEDIUM' });
+            if (v?.taint) {
+              found('SQL_INJECTION', `Tainted ${v.source} flows into ${m.name}()`, { severity: 'HIGH' });
+            }
+          }
+          break;
+        }
+        case 'Ljava/io/File;-><init>': {
+          // Flag 2-arg File(parentDir, taintedChild) or openFile/openAssetFile with tainted Uri.getLastPathSegment()
+          const v0 = val(0); const v1 = val(1);
+          const isTwoArg = m.paramTypes.length === 2;
+          if (isTwoArg && v1?.taint && (v1.source?.includes('LastPathSegment') || v1.source?.includes('Intent') || v1.source?.includes('QueryParameter'))) {
+            found('PATH_TRAVERSAL', `Tainted ${v1.source} joined as child path in File(parent, child)`, { severity: 'HIGH' });
+          } else if ((mref.name === 'openFile' || mref.name === 'openAssetFile') && (v0?.taint || v1?.taint)) {
+            const t = v1?.taint ? v1 : v0;
+            found('PATH_TRAVERSAL', `Tainted ${t.source} used in ContentProvider.${mref.name}() File.<init>`, { severity: 'HIGH' });
           }
           break;
         }
@@ -633,6 +933,7 @@ function scanMethod(buf, base, size, ctx) {
         }
         case 'Ljava/lang/String;->getBytes':
           if (recv?.k === 'str') result = { k: 'constbytes' };
+          else if (recv?.taint) result = { k: 'taint', taint: true, source: recv.source };
           break;
         case 'Landroid/util/Base64;->decode':
           if (val(0)?.k === 'str' || val(0)?.k === 'constbytes') result = { k: 'constbytes' };
@@ -645,17 +946,22 @@ function scanMethod(buf, base, size, ctx) {
           const sb = {
             k: 'sb',
             sensitive: Boolean((initArg?.k === 'str' && SENSITIVE_TEXT_RE.test(initArg.v)) || initArg?.sensitive),
+            taint: Boolean(initArg?.taint),
+            source: initArg?.source || null,
             hasHttpPrefix: Boolean(initArg?.httpPrefix),
+            isLogcat: Boolean(initArg?.k === 'str' && /\blogcat\b/i.test(initArg.v)),
             parts: initArg ? 1 : 0
           };
           if (!isStatic && args[0] !== undefined) regs.set(args[0], sb);
           break;
         }
         case 'Ljava/lang/StringBuilder;->append': {
-          const sb = recv?.k === 'sb' ? recv : { k: 'sb', sensitive: false, hasHttpPrefix: false, parts: 0 };
+          const sb = recv?.k === 'sb' ? recv : { k: 'sb', sensitive: false, taint: false, source: null, hasHttpPrefix: false, isLogcat: false, parts: 0 };
           const a = val(0);
           if ((a?.k === 'str' && SENSITIVE_TEXT_RE.test(a.v)) || a?.sensitive) sb.sensitive = true;
+          if (a?.taint) { sb.taint = true; sb.source = sb.source || a.source; }
           if (a?.httpPrefix && sb.parts === 0) sb.hasHttpPrefix = true;
+          if (a?.k === 'str' && /\blogcat\b/i.test(a.v)) sb.isLogcat = true;
           sb.parts++;
           if (!isStatic && args[0] !== undefined) regs.set(args[0], sb);
           result = sb;
@@ -663,21 +969,29 @@ function scanMethod(buf, base, size, ctx) {
         }
         case 'Ljava/lang/StringBuilder;->toString': {
           const sb = recv?.k === 'sb' ? recv : null;
-          if (origin === 'app' && sb?.hasHttpPrefix && sb.parts >= 2) {
+          if (emitFindings && origin === 'app' && sb?.hasHttpPrefix && sb.parts >= 2) {
             appCleartextHostSet.add('<dynamic-http-url>');
           }
-          result = { k: 'dyn', sensitive: Boolean(sb?.sensitive) };
+          result = { k: 'dyn', sensitive: Boolean(sb?.sensitive), taint: Boolean(sb?.taint), source: sb?.source || null, isLogcat: Boolean(sb?.isLogcat) };
           break;
         }
         case 'Ljava/lang/String;->format':
         case 'Ljava/lang/String;->concat': {
-          const a0 = val(0);
+          const a0 = val(0); const a1 = val(1);
           const isSens = (recv?.k === 'str' && SENSITIVE_TEXT_RE.test(recv.v)) || (a0?.k === 'str' && SENSITIVE_TEXT_RE.test(a0.v)) || Boolean(recv?.sensitive || a0?.sensitive);
-          if (origin === 'app' && m.name === 'concat' && recv?.httpPrefix) appCleartextHostSet.add('<dynamic-http-url>');
-          result = { k: 'dyn', sensitive: isSens };
+          const tSrc = recv?.source || a0?.source || a1?.source || null;
+          const isTaint = Boolean(recv?.taint || a0?.taint || a1?.taint);
+          if (emitFindings && origin === 'app' && m.name === 'concat' && recv?.httpPrefix) appCleartextHostSet.add('<dynamic-http-url>');
+          result = { k: 'dyn', sensitive: isSens, taint: isTaint, source: tSrc };
           break;
         }
-        default:
+        default: {
+          if (!result && TAINT_PROPAGATORS_RECV.has(m.key) && recv?.taint) {
+            result = { k: 'taint', taint: true, source: recv.source, sensitive: Boolean(recv.sensitive) };
+          } else if (!result && TAINT_PROPAGATORS_ARG0.has(m.key) && val(0)?.taint) {
+            result = { k: 'taint', taint: true, source: val(0).source, sensitive: Boolean(val(0).sensitive) };
+          }
+        }
       }
       lastInvoke = result;
       continue;
@@ -698,14 +1012,14 @@ function scanMethod(buf, base, size, ctx) {
       case 0x16: case 0x17: case 0x18: case 0x19: clear2(A8); break;
       case 0x1a: recordConstStr(A8, str(u16(pc + 1))); break;
       case 0x1b: recordConstStr(A8, str(buf.readUInt32LE(base + (pc + 1) * 2))); break;
-      case 0x22: { // new-instance vAA, type@BBBB
+      case 0x22: {
         const simple = simpleClassName(typeDesc(u16(pc + 1)));
         if (SENSITIVE_IDENT_RE.test(simple)) setReg(A8, { k: 'obj', sensitive: true });
         else regs.delete(A8);
         break;
       }
       case 0x26: setReg(A8, { k: 'constarr' }); break;
-      case 0x54: { // iget-object vA, vB, field@CCCC
+      case 0x54: {
         const fIdx = u16(pc + 1);
         const fVal = dexConstFields.get(fIdx);
         if (fVal) setReg(A4, fVal);
@@ -713,7 +1027,7 @@ function scanMethod(buf, base, size, ctx) {
         else regs.delete(A4);
         break;
       }
-      case 0x62: { // sget-object vAA, field@BBBB
+      case 0x62: {
         const fIdx = u16(pc + 1);
         const fVal = dexConstFields.get(fIdx);
         if (fVal) setReg(A8, fVal);
@@ -734,4 +1048,5 @@ function scanMethod(buf, base, size, ctx) {
         }
     }
   }
+  return regs;
 }

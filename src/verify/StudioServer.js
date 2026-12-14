@@ -11,7 +11,38 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import AdamVerifyRunner from './AdamVerifyRunner.js';
+
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const LOOPBACK_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+function constantTimeEquals(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length === 0 || ba.length !== bb.length) return false;
+  return timingSafeEqual(ba, bb);
+}
+
+function isAllowedLoopbackHost(hostHeader) {
+  if (!hostHeader) return true; // HTTP/1.0 or synthetic requests without Host
+  return LOOPBACK_HOST_RE.test(String(hostHeader).trim());
+}
+
+function isAllowedOrigin(req) {
+  const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') return false;
+  const origin = req.headers.origin;
+  if (origin && !LOOPBACK_ORIGIN_RE.test(String(origin).trim())) return false;
+  return true;
+}
+
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+  'cache-control': 'no-store'
+};
 
 export function discoverReports(reportsDir) {
   const root = path.resolve(reportsDir);
@@ -101,7 +132,7 @@ export function discoverReports(reportsDir) {
   return { audits, watches, radars, benchmarks };
 }
 
-function renderStudioHtml() {
+function renderStudioHtml(studioToken) {
   return `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -192,6 +223,10 @@ function renderStudioHtml() {
   </section>
 </main>
 <script>
+const STUDIO_TOKEN = ${JSON.stringify(studioToken)};
+function escHtml(v) {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
 const suiteModel = {
   name: "Custom Visual QA Suite",
   appUnderTest: "Android App",
@@ -262,10 +297,10 @@ function addBackStep() { pushStep({ op: 'navigateBack', waitMs: 700 }); }
 
 async function refreshScreen() {
   document.getElementById('nodes-wrap').innerHTML = 'جاري قراءة شاشة الهاتف...';
-  const res = await fetch('/api/live-screen');
+  const res = await fetch('/api/live-screen', { headers: { 'x-studio-token': STUDIO_TOKEN } });
   const data = await res.json();
   if (!data.ok) {
-    document.getElementById('nodes-wrap').innerHTML = '<div style="color:#f87171">تعذر الاتصال بالجسر: ' + (data.error || 'OFFLINE') + '</div>';
+    document.getElementById('nodes-wrap').innerHTML = '<div style="color:#f87171">تعذر الاتصال بالجسر: ' + escHtml(data.error || 'OFFLINE') + '</div>';
     return;
   }
   currentPkg = data.state.packageName || '';
@@ -274,7 +309,7 @@ async function refreshScreen() {
   document.getElementById('builder-pkg').textContent = 'الحزمة الحالية: ' + currentPkg;
   renderJson();
   if (data.screenshot && data.screenshot.base64) {
-    document.getElementById('shot-wrap').innerHTML = '<img id="live-img" class="screen-img" style="cursor:crosshair" onclick="pickByClick(event)" src="data:' + (data.screenshot.mimeType || 'image/jpeg') + ';base64,' + data.screenshot.base64 + '" />';
+    document.getElementById('shot-wrap').innerHTML = '<img id="live-img" class="screen-img" style="cursor:crosshair" onclick="pickByClick(event)" src="data:' + escHtml(data.screenshot.mimeType || 'image/jpeg') + ';base64,' + escHtml(data.screenshot.base64) + '" />';
   }
   const allVisible = (data.state.nodes || []).filter(n => n.visible && n.bounds);
   window._allVisibleNodes = allVisible;
@@ -282,8 +317,8 @@ async function refreshScreen() {
   window._liveNodes = nodes;
   document.getElementById('nodes-wrap').innerHTML = nodes.map((n, i) => {
     const label = n.text || n.contentDescription || '(بدون نص)';
-    return '<div class="node-item"><div><strong>' + (n.className || '').split('.').pop() + '</strong> <code>' + (n.resourceId || '') + '</code></div>' +
-      '<div style="color:#cbd5e1;margin:3px 0">' + label.slice(0, 60) + '</div>' +
+    return '<div class="node-item"><div><strong>' + escHtml((n.className || '').split('.').pop()) + '</strong> <code>' + escHtml(n.resourceId || '') + '</code></div>' +
+      '<div style="color:#cbd5e1;margin:3px 0">' + escHtml(label.slice(0, 60)) + '</div>' +
       '<button class="btn" onclick="addNodeStep(' + i + ',\\'tap\\')">+ tap</button>' +
       (n.editable ? '<button class="btn" onclick="addNodeStep(' + i + ',\\'typeText\\')">+ typeText</button>' : '') +
       '<button class="btn btn-sec" onclick="addNodeStep(' + i + ',\\'assertVisible\\')">+ assert</button></div>';
@@ -325,7 +360,7 @@ window.pickByClick = function(ev) {
   window._pickedNode = best;
   const lbl = best.text || best.contentDescription || best.resourceId || (best.className || '').split('.').pop();
   document.getElementById('picked-node').innerHTML =
-    '<div class="node-item"><strong>🎯 العنصر المحدد:</strong> ' + lbl + '<br/><code>' + (best.resourceId || '') + '</code><div style="margin-top:6px">' +
+    '<div class="node-item"><strong>🎯 العنصر المحدد:</strong> ' + escHtml(lbl) + '<br/><code>' + escHtml(best.resourceId || '') + '</code><div style="margin-top:6px">' +
     '<button class="btn" onclick="pushStep({op:\\'tap\\',selector:makeSelector(window._pickedNode),waitMs:900})">+ tap</button>' +
     (best.editable ? '<button class="btn" onclick="pushStep({op:\\'typeText\\',selector:makeSelector(window._pickedNode),text:\\'قيمة_الاختبار\\',waitMs:500})">+ typeText</button>' : '') +
     '<button class="btn btn-sec" onclick="pushStep({op:\\'assertVisible\\',selector:makeSelector(window._pickedNode)})">+ assert</button></div></div>';
@@ -336,7 +371,7 @@ async function runSuiteLive() {
   box.innerHTML = '⏳ جاري تنفيذ الحزمة حياً على الهاتف...';
   try {
     const suite = JSON.parse(document.getElementById('suite-json').value);
-    const res = await fetch('/api/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(suite) });
+    const res = await fetch('/api/run', { method: 'POST', headers: { 'content-type': 'application/json', 'x-studio-token': STUDIO_TOKEN }, body: JSON.stringify(suite) });
     const data = await res.json();
     if (!data.ok) { box.innerHTML = '<span style="color:#f87171">❌ خطأ: ' + (data.error || 'RUN_FAILED') + '</span>'; return; }
     box.innerHTML = '✅ انتهى التنفيذ: <strong>' + data.verdict + ' (' + data.passed + '/' + data.total + ')</strong> • <a class="btn" href="' + data.htmlUrl + '" target="_blank">فتح REPORT.html</a> <a class="btn btn-sec" href="' + data.junitUrl + '" target="_blank">JUNIT.xml</a>';
@@ -356,30 +391,47 @@ export function createStudioServer(options = {}) {
   const reportsDir = path.resolve(options.reportsDir || 'reports');
   const bridgeUrl = String(options.bridgeUrl || process.env.ANDROID_BRIDGE_URL || 'http://127.0.0.1:8765').replace(/\/$/, '');
   const token = String(options.token || process.env.ANDROID_BRIDGE_TOKEN || '');
+  const studioToken = String(options.studioToken || randomBytes(32).toString('hex'));
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     try {
+      // Defense against DNS Rebinding attacks targeting loopback servers
+      if (!isAllowedLoopbackHost(req.headers.host)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: 'DNS_REBINDING_BLOCKED' }));
+      }
+
       const urlObj = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = decodeURIComponent(urlObj.pathname);
 
+      // Defense against Cross-Site Request Forgery (CSRF) on all API endpoints
+      if (pathname.startsWith('/api/') && !isAllowedOrigin(req)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({ ok: false, error: 'CROSS_ORIGIN_BLOCKED' }));
+      }
+
       if (pathname === '/api/health') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({ ok: true, service: 'ADAM Verify Studio', reportsDir }));
       }
 
       if (pathname === '/api/reports') {
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(discoverReports(reportsDir)));
       }
 
       if (pathname === '/api/run' && req.method === 'POST') {
+        if (!constantTimeEquals(req.headers['x-studio-token'], studioToken)) {
+          res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: 'INVALID_STUDIO_TOKEN' }));
+        }
         const chunks = [];
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
           if (size > 512 * 1024) {
-            res.writeHead(413, { 'content-type': 'application/json' });
+            res.writeHead(413, { ...SECURITY_HEADERS, 'content-type': 'application/json' });
             return res.end(JSON.stringify({ ok: false, error: 'PAYLOAD_TOO_LARGE' }));
           }
           chunks.push(chunk);
@@ -396,7 +448,7 @@ export function createStudioServer(options = {}) {
           outputDir: path.join(reportsDir, runFolder),
           disableDeepProfile: options.disableDeepProfile
         });
-        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify({
           ok: true,
           runId: report.runId,
@@ -410,8 +462,12 @@ export function createStudioServer(options = {}) {
       }
 
       if (pathname === '/api/live-screen') {
+        if (!constantTimeEquals(req.headers['x-studio-token'], studioToken)) {
+          res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
+          return res.end(JSON.stringify({ ok: false, error: 'INVALID_STUDIO_TOKEN' }));
+        }
         if (!token) {
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ ok: false, error: 'ANDROID_BRIDGE_TOKEN_NOT_SET' }));
         }
         try {
@@ -421,10 +477,10 @@ export function createStudioServer(options = {}) {
           ]);
           const state = stRes.ok ? await stRes.json() : { ok: false };
           const screenshot = shRes.ok ? await shRes.json() : { ok: false };
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ ok: Boolean(state?.ok), state, screenshot }));
         } catch (e) {
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'application/json; charset=utf-8' });
           return res.end(JSON.stringify({ ok: false, error: e?.message || 'BRIDGE_UNREACHABLE' }));
         }
       }
@@ -433,11 +489,11 @@ export function createStudioServer(options = {}) {
         const rel = pathname.slice('/reports/'.length);
         const resolved = path.resolve(reportsDir, rel);
         if (!resolved.startsWith(reportsDir + path.sep) && resolved !== reportsDir) {
-          res.writeHead(403, { 'content-type': 'text/plain' });
+          res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'text/plain' });
           return res.end('Forbidden');
         }
         if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-          res.writeHead(404, { 'content-type': 'text/plain' });
+          res.writeHead(404, { ...SECURITY_HEADERS, 'content-type': 'text/plain' });
           return res.end('Not found');
         }
         const ext = path.extname(resolved).toLowerCase();
@@ -445,20 +501,22 @@ export function createStudioServer(options = {}) {
           : ext === '.xml' ? 'application/xml; charset=utf-8'
           : ext === '.json' ? 'application/json; charset=utf-8'
           : 'text/plain; charset=utf-8';
-        res.writeHead(200, { 'content-type': ct });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': ct });
         return res.end(fs.readFileSync(resolved));
       }
 
       if (pathname === '/' || pathname === '/index.html') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-        return res.end(renderStudioHtml());
+        res.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'text/html; charset=utf-8' });
+        return res.end(renderStudioHtml(studioToken));
       }
 
-      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.writeHead(404, { ...SECURITY_HEADERS, 'content-type': 'text/plain' });
       res.end('Not Found');
     } catch (err) {
-      res.writeHead(500, { 'content-type': 'application/json' });
+      res.writeHead(500, { ...SECURITY_HEADERS, 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: err?.message || 'INTERNAL_ERROR' }));
     }
   });
+  server.studioToken = studioToken;
+  return server;
 }

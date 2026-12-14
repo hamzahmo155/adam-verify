@@ -1,13 +1,21 @@
 {
   "name": "adam-verify",
-  "version": "3.2.0",
-  "description": "Local-first, zero-ADB Android QA automation, 24/7 synthetic app monitor, and OWASP MASVS client-side privacy & security auditor with cryptographic SHA-256 evidence.",
+  "version": "3.3.0",
+  "description": "Local-first, zero-ADB Android QA automation, 24/7 synthetic app monitor, and OWASP MASVS client-side privacy & Dalvik CFG/taint security auditor with cryptographic SHA-256 evidence.",
   "type": "module",
+  "main": "./src/verify/index.js",
+  "exports": {
+    ".": "./src/verify/index.js"
+  },
+  "bin": {
+    "adam-verify": "./bin/adam-verify.mjs"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=75 test/*.test.js",
     "verify": "node scripts/adam-verify.mjs",
     "watch": "node scripts/adam-watch.mjs",
     "inspect": "node scripts/adam-verify-inspect.mjs",

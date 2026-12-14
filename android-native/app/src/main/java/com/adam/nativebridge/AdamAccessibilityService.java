@@ -205,25 +205,6 @@ public class AdamAccessibilityService extends AccessibilityService {
         return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
     }
 
-    /** End a visible system call only when the verified end-call control exists. */
-    public boolean clickEndCallControl() {
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        return clickEndCallControl(root);
-    }
-
-    private boolean clickEndCallControl(AccessibilityNodeInfo node) {
-        if (node == null) return false;
-        String id = node.getViewIdResourceName() == null ? "" : node.getViewIdResourceName();
-        String description = node.getContentDescription() == null ? "" : node.getContentDescription().toString();
-        if (id.contains("end_call") || description.contains("إنهاء المكالمة") || description.toLowerCase().contains("end call")) {
-            AccessibilityNodeInfo target = node;
-            while (target != null && !target.isClickable()) target = target.getParent();
-            return target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-        }
-        for (int i = 0; i < node.getChildCount(); i++) if (clickEndCallControl(node.getChild(i))) return true;
-        return false;
-    }
-
     public boolean globalAction(int action) { return performGlobalAction(action); }
 
     public boolean swipe(int x1, int y1, int x2, int y2, long duration) {

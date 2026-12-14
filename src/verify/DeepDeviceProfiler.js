@@ -9,6 +9,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertValidPackageName, shellSingleQuote } from './SafeAdb.js';
 
 const ARABIC_DIGITS = '٠١٢٣٤٥٦٧٨٩';
 
@@ -259,30 +260,33 @@ function runAdbShell(adbExe, shellCmd, timeoutMs = 8000) {
 
 export function resetGfxProfiler(packageName) {
   if (!packageName) return false;
+  const safePkg = assertValidPackageName(packageName);
   const adb = resolveAdbExecutable();
-  return runAdbShell(adb, `dumpsys gfxinfo ${packageName} reset`, 5000) !== null;
+  return runAdbShell(adb, `dumpsys gfxinfo ${shellSingleQuote(safePkg)} reset`, 5000) !== null;
 }
 
 export function collectDeepDeviceProfile(packageName, options = {}) {
   if (!packageName) return null;
+  const safePkg = assertValidPackageName(packageName);
   const adb = options.adbExe || resolveAdbExecutable();
   const runCmd = options.runShell || ((cmd) => runAdbShell(adb, cmd));
 
-  const memRaw = runCmd(`dumpsys meminfo ${packageName}`);
-  const gfxRaw = runCmd(`dumpsys gfxinfo ${packageName}`);
-  const pkgRaw = runCmd(`dumpsys package ${packageName}`);
+  const qPkg = shellSingleQuote(safePkg);
+  const memRaw = runCmd(`dumpsys meminfo ${qPkg}`);
+  const gfxRaw = runCmd(`dumpsys gfxinfo ${qPkg}`);
+  const pkgRaw = runCmd(`dumpsys package ${qPkg}`);
   const logRaw = runCmd(`logcat -d -t 250`);
 
   const memory = memRaw ? parseMeminfo(memRaw) : null;
   const graphics = gfxRaw ? parseGfxinfo(gfxRaw) : null;
-  const packageIntel = pkgRaw ? parsePackageDeepIntel(pkgRaw, packageName) : null;
-  const runtimeLogs = logRaw ? parseAppLogcat(logRaw, packageName) : null;
+  const packageIntel = pkgRaw ? parsePackageDeepIntel(pkgRaw, safePkg) : null;
+  const runtimeLogs = logRaw ? parseAppLogcat(logRaw, safePkg) : null;
 
   if (!memory && !graphics && !packageIntel) return null;
 
   return {
     schema: 'adam.deep-profile.v1',
-    packageName,
+    packageName: safePkg,
     collectedAt: new Date().toISOString(),
     memory,
     graphics,

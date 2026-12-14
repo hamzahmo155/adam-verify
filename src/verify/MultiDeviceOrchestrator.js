@@ -12,6 +12,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import AdamVerifyRunner from './AdamVerifyRunner.js';
+import { assertValidDeviceSerial } from './SafeAdb.js';
 
 function resolveAdb() {
   if (process.env.ADB_PATH && fs.existsSync(process.env.ADB_PATH)) return process.env.ADB_PATH;
@@ -32,7 +33,7 @@ export function discoverConnectedAdbDevices(options = {}) {
   for (const line of lines) {
     const parts = line.split(/\s+/);
     if (parts.length < 2 || parts[1] !== 'device') continue;
-    const serial = parts[0];
+    const serial = assertValidDeviceSerial(parts[0]);
     const modelMatch = line.match(/model:([^\s]+)/);
     const model = modelMatch ? modelMatch[1] : serial;
     const port = basePort + devices.length;

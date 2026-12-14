@@ -16,6 +16,7 @@ import { createStudioServer } from '../src/verify/StudioServer.js';
 import { decodeBinaryAxml, auditNetworkSecurityConfig, readArscGlobalStrings } from '../src/verify/BinaryAxmlDecoder.js';
 import { auditManifest } from '../src/verify/ManifestAuditor.js';
 import { analyzeDexBytecode, isLibraryClass } from '../src/verify/DexBytecodeAnalyzer.js';
+import { assertValidPackageName, assertSafeDevicePath, assertValidDeviceSerial, shellSingleQuote } from '../src/verify/SafeAdb.js';
 import { runFleetSuite } from '../src/verify/MultiDeviceOrchestrator.js';
 import { normalizeWdaTree } from '../src/verify/IosWdaAdapter.js';
 import { analyzeIpaBuffer } from '../src/verify/IpaStaticAnalyzer.js';
@@ -1025,9 +1026,33 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
       await new Promise((resolve) => server2.listen(0, '127.0.0.1', resolve));
       const port2 = server2.address().port;
       try {
-        const runRes = await (await fetch(`http://127.0.0.1:${port2}/api/run`, {
+        // Security check: missing x-studio-token MUST be rejected with 403
+        const noTokRes = await fetch(`http://127.0.0.1:${port2}/api/run`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'Unauthorized CSRF Attempt', cases: [] })
+        });
+        assert.equal(noTokRes.status, 403);
+
+        // Security check: cross-origin Origin header MUST be rejected with 403
+        const csrfRes = await fetch(`http://127.0.0.1:${port2}/api/run`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://evil.attacker.test',
+            'x-studio-token': server2.studioToken
+          },
+          body: JSON.stringify({ name: 'Cross-Origin CSRF Attempt', cases: [] })
+        });
+        assert.equal(csrfRes.status, 403);
+
+        // Security check: /api/live-screen without x-studio-token MUST be rejected with 403
+        const liveNoTok = await fetch(`http://127.0.0.1:${port2}/api/live-screen`);
+        assert.equal(liveNoTok.status, 403);
+
+        const runRes = await (await fetch(`http://127.0.0.1:${port2}/api/run`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-studio-token': server2.studioToken },
           body: JSON.stringify({ name: 'Live Studio Run', cases: [{ id: 's1', steps: [] }] })
         })).json();
         assert.equal(runRes.ok, true);
@@ -1817,5 +1842,103 @@ describe('ADAM Verify v3.2 — DexBytecodeAnalyzer (argument values & app vs lib
     const badRules = bc.findings.filter((f) => f.method === 'badCrypto').map((f) => f.rule).sort();
     assert.deepEqual(badRules, ['ECB_CRYPTO', 'HARDCODED_CRYPTO_KEY']);
     assert.equal(isLibraryClass('Lj$/time/Duration;', 'com.demo'), true);
+  });
+});
+describe('ADAM Verify v3.3 — AppSec Hardening (SafeAdb injection, Studio DNS-Rebinding, CFG & Inter-Procedural Taint)', () => {
+  it('blocks ADB shell command injection via package names, device paths, and serials', () => {
+    assert.equal(assertValidPackageName('com.example.shop_v2'), 'com.example.shop_v2');
+    assert.throws(() => assertValidPackageName('com.example.shop; id'), /INVALID_PACKAGE_NAME/);
+    assert.throws(() => assertValidPackageName('com.example.$(whoami)'), /INVALID_PACKAGE_NAME/);
+    assert.throws(() => assertValidPackageName('com.example.shop && ls'), /INVALID_PACKAGE_NAME/);
+
+    assert.equal(
+      assertSafeDevicePath('/data/app/~~abc123==/com.example.shop-xyz==/split_config.arm64_v8a.apk'),
+      '/data/app/~~abc123==/com.example.shop-xyz==/split_config.arm64_v8a.apk'
+    );
+    assert.throws(() => assertSafeDevicePath('/data/app/"$(id)"/base.apk'), /INVALID_DEVICE_PATH/);
+    assert.throws(() => assertSafeDevicePath('/data/app/../etc/passwd'), /INVALID_DEVICE_PATH/);
+    assert.throws(() => assertValidDeviceSerial('emu;reboot'), /INVALID_DEVICE_SERIAL/);
+    assert.equal(shellSingleQuote("a'b"), "'a'\\''b'");
+  });
+
+  it('blocks DNS rebinding on StudioServer via strict Host header check', async () => {
+    const httpMod = await import('node:http');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-dns-rebind-'));
+    const server = createStudioServer({ reportsDir: tmpDir, token: 'secret' });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address();
+    try {
+      const status = await new Promise((resolve, reject) => {
+        const req = httpMod.request({
+          host: '127.0.0.1',
+          port,
+          path: '/api/reports',
+          headers: { host: 'evil.rebind.attacker:4100' }
+        }, (res) => { res.resume(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(status, 403);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves constants across CFG branch joins and tracks inter-procedural taint into WebView.loadUrl', () => {
+    const strings = [
+      'Lcom/demo/DeepWeb;',            // 0
+      'Landroid/content/Intent;',      // 1
+      'Landroid/webkit/WebView;',      // 2
+      'Landroid/webkit/WebSettings;',  // 3
+      'Ljava/lang/String;',            // 4
+      'V', 'Z', 'L',                   // 5, 6, 7
+      'getStringExtra', 'loadUrl', 'setAllowFileAccessFromFileURLs', // 8, 9, 10
+      'readExtra', 'openWithBranch', 'url' // 11, 12, 13
+    ];
+    const types = [0, 1, 2, 3, 4, 5, 6]; // 0=DeepWeb, 1=Intent, 2=WebView, 3=WebSettings, 4=String, 5=V, 6=Z
+    const protos = [
+      { shorty: 5, ret: 5, params: [] },  // 0: ()V
+      { shorty: 7, ret: 4, params: [4] }, // 1: (String)String
+      { shorty: 5, ret: 5, params: [4] }, // 2: (String)V
+      { shorty: 5, ret: 5, params: [6] }, // 3: (Z)V
+      { shorty: 7, ret: 4, params: [] }   // 4: ()String
+    ];
+    const methods = [
+      { cls: 1, proto: 1, name: 8 },  // 0: Intent->getStringExtra(String)String
+      { cls: 2, proto: 2, name: 9 },  // 1: WebView->loadUrl(String)V
+      { cls: 3, proto: 3, name: 10 }, // 2: WebSettings->setAllowFileAccessFromFileURLs(Z)V
+      { cls: 0, proto: 4, name: 11 }, // 3: com.demo.DeepWeb->readExtra()String
+      { cls: 0, proto: 0, name: 12 }  // 4: com.demo.DeepWeb->openWithBranch()V
+    ];
+    // readExtra(): const-string v1, "url"; invoke-virtual {v0, v1}, Intent.getStringExtra; move-result-object v1; return-object v1
+    const readExtraInsns = [0x011a, 13, 0x206e, 0, 0x0010, 0x010c, 0x0111];
+    // openWithBranch():
+    //   0: const/4 v1, 1               (0x1112)
+    //   1: if-eqz v0, +3 (-> pc 4)     (0x0038, 0x0003)
+    //   3: nop                         (0x0000)
+    //   4: [JOIN TARGET] invoke-virtual {v2, v1}, WebSettings.setAllowFileAccessFromFileURLs (0x206e, 2, 0x0012)
+    //   7: invoke-virtual {v0}, readExtra (0x106e, 3, 0x0000)
+    //  10: move-result-object v3       (0x030c)
+    //  11: invoke-virtual {v2, v3}, WebView.loadUrl (0x206e, 1, 0x0032)
+    //  14: return-void                 (0x000e)
+    const branchAndTaintInsns = [
+      0x1112,
+      0x0038, 0x0003,
+      0x0000,
+      0x206e, 2, 0x0012,
+      0x106e, 3, 0x0000,
+      0x030c,
+      0x206e, 1, 0x0032,
+      0x000e
+    ];
+    const dex = buildMinimalBytecodeDex({
+      strings, types, protos, methods,
+      classes: [{ clsTypeIdx: 0, methods: [{ methodIdx: 3, insns: readExtraInsns }, { methodIdx: 4, insns: branchAndTaintInsns }] }]
+    });
+    const bc = analyzeDexBytecode(dex, { appPackage: 'com.demo' });
+    assert.equal(bc.ok, true);
+    const rules = bc.findings.filter((f) => f.method === 'openWithBranch').map((f) => f.rule).sort();
+    assert.deepEqual(rules, ['WEBVIEW_FILE_ACCESS', 'WEBVIEW_TAINTED_URL']);
   });
 });

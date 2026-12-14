@@ -18,8 +18,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Run zero-dependency unit tests
-        run: npm test
+      - name: Run zero-dependency unit tests (with 75%+ line coverage gate on Node 22)
+        run: |
+          if [ "${{ matrix.node-version }}" = "22" ]; then
+            npm run test:coverage
+          else
+            npm test
+          fi
+      - name: Verify unified CLI entrypoint
+        run: node bin/adam-verify.mjs --help
 
   android-build:
     name: Android Native Bridge Build, JUnit & Self-Audit
