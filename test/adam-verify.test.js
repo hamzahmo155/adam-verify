@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import AdamVerifyRunner, { evaluateCaseExpectations } from '../src/verify/AdamVerifyRunner.js';
 import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
+import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml } from '../src/verify/ReleaseDiffEngine.js';
 
 describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
   it('passes when status, verified, executed, minSteps, and contains match', () => {
@@ -726,5 +727,68 @@ describe('ADAM Verify — RuntimePrivacyAuditor (live UI exposure & clipboard ch
     assert.equal(summary.clipboardChanged, true);
     assert.equal(summary.unmaskedSecretFields, 1);
     assert.equal(JSON.stringify(summary).includes('TOP-SECRET-OTP-9911'), false);
+  });
+});
+
+describe('ADAM Verify — ReleaseDiffEngine (release-over-release regression & CTO draft)', () => {
+  it('detects version bump, new permission, new exported component, cleartext flip, and renders draft + HTML', () => {
+    const prev = {
+      packageName: 'com.example.shop',
+      appLabel: 'متجر المثال',
+      versionName: '2.1.0',
+      versionCode: 210,
+      targetSdk: 34,
+      apkSizeMb: 18.2,
+      score: 90,
+      grade: 'A',
+      signing: { sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+      flags: { debuggable: false, usesCleartextTraffic: false, allowBackup: false },
+      permissions: { dangerousRequested: ['android.permission.CAMERA'] },
+      exportedUnprotected: { components: [{ type: 'activity', name: 'com.example.shop.DeepLinkActivity', origin: 'app' }] }
+    };
+    const curr = {
+      ...prev,
+      versionName: '2.2.0',
+      versionCode: 220,
+      apkSizeMb: 21.7,
+      score: 60,
+      grade: 'C',
+      flags: { debuggable: false, usesCleartextTraffic: true, allowBackup: false },
+      permissions: { dangerousRequested: ['android.permission.CAMERA', 'android.permission.READ_PHONE_STATE'] },
+      exportedUnprotected: {
+        components: [
+          { type: 'activity', name: 'com.example.shop.DeepLinkActivity', origin: 'app' },
+          { type: 'service', name: 'com.example.shop.SyncService', origin: 'app' }
+        ]
+      }
+    };
+
+    const diff = computeReleaseDiff(prev, curr);
+    assert.equal(diff.versionChanged, true);
+    assert.equal(diff.apkSizeMb.delta, 3.5);
+    assert.equal(diff.score.delta, -30);
+    assert.deepEqual(diff.permissions.added, ['android.permission.READ_PHONE_STATE']);
+    assert.equal(diff.exportedComponents.added.length, 1);
+    assert.equal(diff.exportedComponents.added[0].name, 'com.example.shop.SyncService');
+    assert.equal(diff.hasSecurityRegressions, true);
+    assert.equal(diff.severity, 'HIGH');
+
+    const draft = renderOutreachDraft(diff);
+    assert.ok(draft.subject.includes('v2.2.0'));
+    assert.ok(draft.body.includes('READ_PHONE_STATE'));
+    assert.ok(draft.body.includes('SyncService'));
+    assert.ok(draft.body.includes('90/100 → 60/100'));
+
+    const html = renderDiffReportHtml({
+      scannedAt: '2026-12-14T12:00:00Z',
+      totalAudited: 1,
+      baselineCount: 0,
+      changedCount: 1,
+      regressionCount: 1,
+      apps: [{ status: 'CHANGED', current: curr, diff }]
+    }, 'deadbeef1234');
+    assert.ok(html.includes('متجر المثال'));
+    assert.ok(html.includes('HIGH DIFF'));
+    assert.ok(html.includes('deadbeef1234'));
   });
 });

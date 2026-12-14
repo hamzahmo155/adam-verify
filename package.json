@@ -11,7 +11,8 @@
     "verify": "node scripts/adam-verify.mjs",
     "watch": "node scripts/adam-watch.mjs",
     "inspect": "node scripts/adam-verify-inspect.mjs",
-    "benchmark": "node scripts/adam-security-benchmark.mjs"
+    "benchmark": "node scripts/adam-security-benchmark.mjs",
+    "release-diff": "node scripts/adam-release-diff.mjs"
   },
   "keywords": [
     "android",

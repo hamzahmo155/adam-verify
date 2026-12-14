@@ -102,6 +102,9 @@ npm run verify -- suites/example-android-settings.json --out reports/settings-au
 # Run the reproducible 8-AI-Apps On-Device Security & Privacy Benchmark
 npm run benchmark -- --preset ai-apps --out reports/ai-apps-benchmark
 
+# Track Play Store updates & release-over-release permission/security diffs (Release Diff Radar)
+npm run release-diff -- com.android.settings --out reports/release-radar
+
 # Start 24/7 Synthetic App Monitoring (every 30 minutes)
 npm run watch -- suites/example-android-settings.json --interval-min 30 --out reports/watch-live
 
