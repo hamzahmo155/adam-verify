@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { renderHtmlAuditReport } from './HtmlReportGenerator.js';
 import { executeUiFlow } from './DeterministicUiFlowExecutor.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from './RuntimePrivacyAuditor.js';
+import { resetGfxProfiler, collectDeepDeviceProfile } from './DeepDeviceProfiler.js';
 
 function sha256Text(text) {
   return createHash('sha256').update(String(text)).digest('hex');
@@ -198,6 +199,10 @@ export default class AdamVerifyRunner {
     const captureScreens = suite.captureScreenshots !== false;
     const captureTelemetry = suite.captureDeviceTelemetry !== false;
     const runSecAudit = Boolean(suite.appPackage) && suite.runSecurityAudit !== false;
+    const runDeepProfile = Boolean(suite.appPackage) && suite.deepProfile !== false && !options.disableDeepProfile && this.fetchImpl === globalThis.fetch;
+    if (runDeepProfile) {
+      resetGfxProfiler(suite.appPackage);
+    }
     const securityAudit = runSecAudit ? await this.readSecurityAudit(suite.appPackage) : null;
     const beforeClipboardText = runSecAudit ? await this.readClipboard() : null;
     const runtimeUiIssues = [];
@@ -291,6 +296,8 @@ export default class AdamVerifyRunner {
     const failedCount = results.length - passedCount;
     const unknownCount = results.filter(r => r.result.executionStatus === 'EXECUTION_UNKNOWN').length;
     const afterClipboardText = runSecAudit ? await this.readClipboard() : null;
+    const deepProfile = options.deepProfileOverride
+      ?? (runDeepProfile ? collectDeepDeviceProfile(suite.appPackage) : null);
     const runtimePrivacyAudit = runSecAudit
       ? summarizeRuntimePrivacy({
           screensScanned,
@@ -311,6 +318,7 @@ export default class AdamVerifyRunner {
       executiveNote: suite.executiveNote || null,
       securityAudit: securityAudit?.ok ? securityAudit : (securityAudit ? { ok: false, error: securityAudit.error || 'UNAVAILABLE' } : null),
       runtimePrivacyAudit,
+      deepProfile,
       startedAt,
       finishedAt: new Date().toISOString(),
       totalDurationMs: Date.now() - startMs,

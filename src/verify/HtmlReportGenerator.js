@@ -128,12 +128,85 @@ function summarizePerformance(report) {
   return { ramStart, ramEnd, battStart, battEnd, avgCaseMs };
 }
 
+function renderDeepProfileSection(dp) {
+  if (!dp) return '';
+  const mem = dp.memory;
+  const gfx = dp.graphics;
+  const intel = dp.packageIntel;
+  const logs = dp.runtimeLogs;
+
+  const gfxCls = !gfx ? '' : gfx.smoothnessRating === 'EXCELLENT' ? 'pass' : gfx.smoothnessRating === 'GOOD_WITH_SPIKES' ? 'warn' : 'fail';
+  const gfxLabel = !gfx ? 'N/A' : gfx.smoothnessRating === 'EXCELLENT' ? 'ممتازة (سلسة)' : gfx.smoothnessRating === 'GOOD_WITH_SPIKES' ? 'جيدة مع تقطّع لحظي' : 'تحتاج تحسين أداء';
+
+  const memGrid = mem
+    ? `<div class="meta-grid">
+        <div><span>الذاكرة الفعلية للتطبيق (Total PSS)</span><code>${mem.totalPssMb ?? '—'} MB</code></div>
+        <div><span>الذاكرة المقيمة (Total RSS)</span><code>${mem.totalRssMb ?? '—'} MB</code></div>
+        <div><span>ذاكرة الرسوميات والصور (Graphics)</span><code>${mem.graphicsMb ?? '—'} MB</code></div>
+        <div><span>Java / Native Heap</span><code>${mem.javaHeapMb ?? '—'}MB / ${mem.nativeHeapMb ?? '—'}MB</code></div>
+      </div>`
+    : '';
+
+  const gfxGrid = gfx
+    ? `<div class="meta-grid">
+        <div><span>الإطارات المرسومة / المتقطعة (Jank)</span><code>${gfx.totalFrames} / ${gfx.jankyFrames} (${gfx.jankyPercent}%)</code></div>
+        <div><span>تقييم السلاسة</span><code class="${gfxCls}">${gfxLabel}</code></div>
+        <div><span>زمن الرسم (p50 / p95 / p99)</span><code>${gfx.p50Ms ?? '—'}ms / ${gfx.p95Ms ?? '—'}ms / ${gfx.p99Ms ?? '—'}ms</code></div>
+        <div><span>إطارات Vsync فائتة</span><code>${gfx.missedVsync}</code></div>
+      </div>`
+    : '';
+
+  const sdksHtml = intel?.embeddedSdks?.length
+    ? `<div class="perm-list"><strong>📦 حزم التتبع والـ SDKs المرصودة (${intel.embeddedSdks.length}):</strong><br/>${intel.embeddedSdks.map((s) => `<code>${esc(s.name)} (${esc(s.category)})</code>`).join(' ')}</div>`
+    : '';
+
+  const queriesHtml = intel?.queriesPackages?.length
+    ? `<div class="perm-list"><strong>🔎 تطبيقات يفحص التطبيق وجودها على جهاز المستخدم (${intel.queriesPackages.length}):</strong><br/>${intel.queriesPackages.map((q) => `<code>${esc(q)}</code>`).join(' ')}</div>`
+    : '';
+
+  const domainsHtml = intel?.authorities?.length
+    ? `<div class="perm-list"><strong>🌐 النطاقات والمخططات المسجّلة في الروابط العميقة (Deep Links):</strong><br/>${intel.schemes.map((s) => `<code class="${s === 'http' ? 'perm-granted' : ''}">${esc(s)}://</code>`).join(' ')} ${intel.authorities.map((a) => `<code class="${intel.nonProdDomains.includes(a) ? 'perm-granted' : ''}">${esc(a)}${intel.nonProdDomains.includes(a) ? ' ⚠️ غير إنتاجي' : ''}</code>`).join(' ')}</div>`
+    : '';
+
+  const deepFindingsHtml = intel?.findings?.length
+    ? `<ul class="findings">${intel.findings.map((f) => {
+        const sevCls = f.severity === 'HIGH' ? 'sev-high' : f.severity === 'MEDIUM' ? 'sev-med' : 'sev-low';
+        return `<li><span class="sev ${sevCls}">${esc(f.severity)}</span> <code>${esc(f.id)}</code> <strong>${esc(f.title)}</strong><div class="impact"><strong>الأثر:</strong> ${esc(f.impact)}</div><div class="rec"><strong>التوصية:</strong> ${esc(f.recommendation)}</div></li>`;
+      }).join('')}</ul>`
+    : '';
+
+  const logsHtml = logs
+    ? `<div class="meta-grid" style="margin-top:10px">
+        <div><span>انهيارات حرجة (FATAL EXCEPTION)</span><code>${logs.fatalExceptions === 0 ? '✅ 0' : `⚠️ ${logs.fatalExceptions}`}</code></div>
+        <div><span>تجمّد التطبيق (ANR)</span><code>${logs.anrSignals === 0 ? '✅ 0' : `⚠️ ${logs.anrSignals}`}</code></div>
+        <div><span>أخطاء خلفية مسجّلة في Logcat</span><code>${logs.errorSampleCount}</code></div>
+      </div>`
+    : '';
+
+  return `<section class="sec-card" style="border-top-color:#7c3aed">
+    <div class="sec-head">
+      <div>
+        <h2>🔬 التحليل الهندسي العميق (الأداء الرسومي، ذاكرة العملية، الروابط العميقة، وحزم التتبع)</h2>
+        <p>قياسات فعلية مباشرة من نظام أندرويد أثناء تشغيل التطبيق (<code>gfxinfo</code> • <code>meminfo</code> • <code>package intel</code> • <code>logcat</code>)</p>
+      </div>
+    </div>
+    ${gfxGrid}
+    ${memGrid}
+    ${logsHtml}
+    ${domainsHtml}
+    ${sdksHtml}
+    ${queriesHtml}
+    ${deepFindingsHtml}
+  </section>`;
+}
+
 export function renderHtmlAuditReport(report, evidenceSha256) {
   const s = report.summary;
   const perf = summarizePerformance(report);
   const verdictClass = s.verdict === 'PASS_VERIFIED' ? 'pass' : 'fail';
   const verdictLabel = s.verdict === 'PASS_VERIFIED' ? '✅ PASS — VERIFIED' : '❌ FAIL';
   const secHtml = renderSecuritySection(report.securityAudit, report.runtimePrivacyAudit);
+  const deepHtml = renderDeepProfileSection(report.deepProfile);
 
   const secSummaryText = report.securityAudit?.ok
     ? `تقييم النظافة الأمنية ${report.securityAudit.score}/100 (${report.securityAudit.grade}) — ${report.securityAudit.findings?.length || 0} ملاحظات قابلة للمراجعة الهندسية.`
@@ -296,6 +369,7 @@ export function renderHtmlAuditReport(report, evidenceSha256) {
   </section>
 
   ${execSummaryHtml}
+  ${deepHtml}
   ${secHtml}
   ${caseCards}
 </div>

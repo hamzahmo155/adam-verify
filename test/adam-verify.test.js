@@ -8,6 +8,7 @@ import AdamVerifyRunner, { evaluateCaseExpectations } from '../src/verify/AdamVe
 import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
 import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml, dispatchReleaseDiffAlerts } from '../src/verify/ReleaseDiffEngine.js';
+import { normalizeArabicDigits, parseMeminfo, parseGfxinfo, parsePackageDeepIntel, parseAppLogcat } from '../src/verify/DeepDeviceProfiler.js';
 
 describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
   it('passes when status, verified, executed, minSteps, and contains match', () => {
@@ -809,5 +810,41 @@ describe('ADAM Verify — ReleaseDiffEngine (release-over-release regression & C
     assert.ok(alertRes.deliveries.every((d) => d.ok));
     assert.equal(sent.length, 2);
     assert.ok(sent[0].body.text.includes('v2.1.0 → v2.2.0'));
+  });
+});
+
+describe('ADAM Verify — DeepDeviceProfiler (Arabic meminfo, gfxinfo, Deep-Link & SDK intel)', () => {
+  it('parses Arabic-Indic meminfo digits, gfxinfo frame jank, non-prod domains, and trackers', () => {
+    assert.equal(normalizeArabicDigits('١٣٤٢٠٨'), '134208');
+    const mem = parseMeminfo('Java Heap: ٤٩٧٦\nNative Heap: ٤٥٢٤\nGraphics: ١٢٨٤٨\nTOTAL PSS: ١٣٤٢٠٨ TOTAL RSS: 209004 TOTAL SWAP PSS: ٧٢٠٩٩');
+    assert.equal(mem.totalPssMb, 131.1);
+    assert.equal(mem.graphicsMb, 12.5);
+    assert.equal(mem.javaHeapMb, 4.9);
+
+    const gfx = parseGfxinfo('Total frames rendered: 653\nJanky frames: 30 (4.59%)\n50th percentile: 14ms\n90th percentile: 25ms\n95th percentile: 34ms\n99th percentile: 150ms\nNumber Missed Vsync: 11');
+    assert.equal(gfx.totalFrames, 653);
+    assert.equal(gfx.jankyPercent, 4.59);
+    assert.equal(gfx.p99Ms, 150);
+    assert.equal(gfx.smoothnessRating, 'NEEDS_OPTIMIZATION');
+
+    const intel = parsePackageDeepIntel(`
+      1b6e48c com.demo.app/.PostsActivity filter 123
+        Scheme: "http"
+        Authority: "beta.demo.sa": -1
+        Scheme: "demo"
+      queriesPackages=[com.whatsapp, com.snapchat.android]
+      com.google.firebase.messaging.FirebaseMessagingService
+      com.google.android.gms.permission.AD_ID: granted=true
+    `, 'com.demo.app');
+    assert.ok(intel.nonProdDomains.includes('beta.demo.sa'));
+    assert.equal(intel.allowsHttpDeepLinks, true);
+    assert.ok(intel.customSchemes.includes('demo'));
+    assert.ok(intel.queriesPackages.includes('com.whatsapp'));
+    assert.ok(intel.embeddedSdks.some((s) => s.name.includes('AD_ID')));
+    assert.ok(intel.findings.some((f) => f.id === 'DEEP-NONPROD-DOMAIN-EXPOSED'));
+
+    const logs = parseAppLogcat('12-14 E com.demo.app RuntimeException\nFATAL EXCEPTION: main com.demo.app', 'com.demo.app');
+    assert.equal(logs.fatalExceptions, 1);
+    assert.ok(logs.errorSampleCount >= 1);
   });
 });
