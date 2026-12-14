@@ -14,6 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { renderHtmlAuditReport } from './HtmlReportGenerator.js';
 import { renderJUnitXml } from './JUnitReportGenerator.js';
 import { executeUiFlow } from './DeterministicUiFlowExecutor.js';
+import { executeIosWdaFlow, captureWdaScreenshot } from './IosWdaAdapter.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from './RuntimePrivacyAuditor.js';
 import { resetGfxProfiler, collectDeepDeviceProfile } from './DeepDeviceProfiler.js';
 import { analyzeInstalledPackageApk } from './ApkStaticAnalyzer.js';
@@ -71,6 +72,7 @@ export default class AdamVerifyRunner {
   constructor(options = {}) {
     this.gatewayUrl = String(options.gatewayUrl || process.env.ADAM_V4_URL || 'http://127.0.0.1:3100').replace(/\/$/, '');
     this.bridgeUrl = String(options.bridgeUrl || process.env.ANDROID_BRIDGE_URL || 'http://127.0.0.1:8765').replace(/\/$/, '');
+    this.wdaUrl = String(options.wdaUrl || process.env.IOS_WDA_URL || 'http://127.0.0.1:8100').replace(/\/$/, '');
     this.token = String(options.token || process.env.ANDROID_BRIDGE_TOKEN || '');
     this.fetchImpl = options.fetchImpl || globalThis.fetch;
     this.timeoutMs = Number(options.timeoutMs || 45000);
@@ -198,10 +200,11 @@ export default class AdamVerifyRunner {
     const sessionId = `adam_verify_${runId}`;
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
+    const isIos = suite.platform === 'ios';
     const captureScreens = suite.captureScreenshots !== false;
-    const captureTelemetry = suite.captureDeviceTelemetry !== false;
-    const runSecAudit = Boolean(suite.appPackage) && suite.runSecurityAudit !== false;
-    const runDeepProfile = Boolean(suite.appPackage) && suite.deepProfile !== false && !options.disableDeepProfile && this.fetchImpl === globalThis.fetch;
+    const captureTelemetry = !isIos && suite.captureDeviceTelemetry !== false;
+    const runSecAudit = !isIos && Boolean(suite.appPackage) && suite.runSecurityAudit !== false;
+    const runDeepProfile = !isIos && Boolean(suite.appPackage) && suite.deepProfile !== false && !options.disableDeepProfile && this.fetchImpl === globalThis.fetch;
     if (runDeepProfile) {
       resetGfxProfiler(suite.appPackage);
     }
@@ -217,13 +220,23 @@ export default class AdamVerifyRunner {
       const taskId = `${runId}-${tc.id}-${randomUUID().slice(0, 8)}`;
       const caseStart = Date.now();
 
-      const beforeShot = captureScreens ? await this.captureScreenshot() : null;
+      const beforeShot = captureScreens
+        ? (isIos ? await captureWdaScreenshot({ wdaUrl: this.wdaUrl, fetchImpl: this.fetchImpl }) : await this.captureScreenshot())
+        : null;
       const beforeTelemetry = captureTelemetry ? await this.readTelemetry() : null;
 
       let response;
       let transportError = null;
       try {
-        if (tc.mode === 'ui-flow' || Array.isArray(tc.steps)) {
+        if (isIos) {
+          const iosBody = await executeIosWdaFlow(tc.steps || [], {
+            wdaUrl: this.wdaUrl,
+            fetchImpl: this.fetchImpl,
+            pollIntervalMs: options.pollIntervalMs,
+            env: options.env || process.env
+          });
+          response = { httpStatus: 200, body: iosBody };
+        } else if (tc.mode === 'ui-flow' || Array.isArray(tc.steps)) {
           const flowBody = await executeUiFlow(tc.steps || [], {
             bridgeUrl: this.bridgeUrl,
             token: this.token,
@@ -241,7 +254,9 @@ export default class AdamVerifyRunner {
         response = { httpStatus: 0, body: { status: 'failed', verified: false, executed: false, error: transportError } };
       }
 
-      const afterShot = captureScreens ? await this.captureScreenshot() : null;
+      const afterShot = captureScreens
+        ? (isIos ? await captureWdaScreenshot({ wdaUrl: this.wdaUrl, fetchImpl: this.fetchImpl }) : await this.captureScreenshot())
+        : null;
       const afterTelemetry = captureTelemetry ? await this.readTelemetry() : null;
 
       if (captureScreens) {

@@ -10,26 +10,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { analyzeApkFile, analyzeInstalledPackageApk } from '../src/verify/ApkStaticAnalyzer.js';
+import { analyzeIpaFile } from '../src/verify/IpaStaticAnalyzer.js';
 
 const args = process.argv.slice(2);
 let apkPath = null;
+let ipaPath = null;
 let pkg = null;
 let outFile = null;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--apk' && args[i + 1]) apkPath = args[++i];
+  else if (args[i] === '--ipa' && args[i + 1]) ipaPath = args[++i];
   else if (args[i] === '--package' && args[i + 1]) pkg = args[++i];
   else if (args[i] === '--out' && args[i + 1]) outFile = args[++i];
 }
 
-if (!apkPath && !pkg) {
-  console.error('❌ Provide --apk <file.apk> or --package <packageName>');
+if (!apkPath && !ipaPath && !pkg) {
+  console.error('❌ Provide --apk <file.apk>, --ipa <file.ipa>, or --package <packageName>');
   process.exit(1);
 }
 
-const result = apkPath
-  ? analyzeApkFile(apkPath, { packageName: pkg })
-  : analyzeInstalledPackageApk(pkg);
+const result = ipaPath
+  ? analyzeIpaFile(ipaPath)
+  : apkPath
+    ? analyzeApkFile(apkPath, { packageName: pkg })
+    : analyzeInstalledPackageApk(pkg);
 
 if (outFile) {
   fs.mkdirSync(path.dirname(path.resolve(outFile)), { recursive: true });

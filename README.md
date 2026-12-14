@@ -109,8 +109,12 @@ npm run benchmark -- --preset ai-apps --out reports/ai-apps-benchmark
 # Track Play Store updates & release-over-release permission/security diffs (Release Diff Radar)
 npm run release-diff -- com.android.settings --out reports/release-radar
 
-# Deep static APK structure, ABI bloat, & secret hygiene audit (zero external deps)
+# Deep static APK (DEX string-pool + Binary AXML network_security_config) or iOS IPA audit
 npm run apk-audit -- --apk path/to/app.apk
+npm run apk-audit -- --ipa path/to/app.ipa
+
+# Parallel multi-device fleet execution (auto-discovers connected ADB devices)
+npm run fleet -- suites/example-android-settings.json --out reports/fleet-run
 
 # Compare two EVIDENCE.json runs for latency, Frame Jank, PSS memory & security regressions
 npm run quality-diff -- reports/run-old/EVIDENCE.json reports/run-new/EVIDENCE.json --out reports/diff

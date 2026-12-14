@@ -13,6 +13,10 @@ import { analyzeApkBuffer, extractDexStrings } from '../src/verify/ApkStaticAnal
 import { renderJUnitXml } from '../src/verify/JUnitReportGenerator.js';
 import { compareAuditRuns, renderQualityDiffHtml } from '../src/verify/RunQualityDiff.js';
 import { createStudioServer } from '../src/verify/StudioServer.js';
+import { decodeBinaryAxml, auditNetworkSecurityConfig } from '../src/verify/BinaryAxmlDecoder.js';
+import { runFleetSuite } from '../src/verify/MultiDeviceOrchestrator.js';
+import { normalizeWdaTree } from '../src/verify/IosWdaAdapter.js';
+import { analyzeIpaBuffer } from '../src/verify/IpaStaticAnalyzer.js';
 
 describe('ADAM Verify — evaluateCaseExpectations (fail-closed invariants)', () => {
   it('passes when status, verified, executed, minSteps, and contains match', () => {
@@ -1067,5 +1071,242 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
     assert.ok(ids.includes('STATIC-CLEARTEXT-HOSTS'));
     assert.ok(audit.dexAnalysis.detectedSdks.some((s) => s.name.includes('Jetpack Compose')));
     assert.equal(JSON.stringify(audit).includes('AIzaSyDummyTestKey1234567890abcdefghijk'), false);
+  });
+});
+
+function buildMinimalBinaryAxml(strings, elementSpecs) {
+  // Build UTF-8 string pool (RES_STRING_POOL_TYPE = 0x0001, UTF8_FLAG = 0x0100)
+  const offsets = [];
+  const dataParts = [];
+  let cursor = 0;
+  for (const s of strings) {
+    offsets.push(cursor);
+    const b = Buffer.from(s, 'utf8');
+    const entry = Buffer.concat([Buffer.from([s.length, b.length]), b, Buffer.from([0])]);
+    dataParts.push(entry);
+    cursor += entry.length;
+  }
+  const strData = Buffer.concat(dataParts);
+  const padLen = (4 - (strData.length % 4)) % 4;
+  const paddedStrData = Buffer.concat([strData, Buffer.alloc(padLen)]);
+  const stringsStart = 28 + strings.length * 4;
+  const poolSize = stringsStart + paddedStrData.length;
+  const pool = Buffer.alloc(poolSize);
+  pool.writeUInt16LE(0x0001, 0);
+  pool.writeUInt16LE(28, 2);
+  pool.writeUInt32LE(poolSize, 4);
+  pool.writeUInt32LE(strings.length, 8);
+  pool.writeUInt32LE(0x0100, 16); // UTF8_FLAG
+  pool.writeUInt32LE(stringsStart, 20);
+  offsets.forEach((o, i) => pool.writeUInt32LE(o, 28 + i * 4));
+  paddedStrData.copy(pool, stringsStart);
+
+  const bodyChunks = [pool];
+  for (const el of elementSpecs) {
+    if (el.end) {
+      const endBuf = Buffer.alloc(24);
+      endBuf.writeUInt16LE(0x0103, 0);
+      endBuf.writeUInt16LE(16, 2);
+      endBuf.writeUInt32LE(24, 4);
+      endBuf.writeInt32LE(-1, 16);
+      endBuf.writeUInt32LE(strings.indexOf(el.tag), 20);
+      bodyChunks.push(endBuf);
+    } else {
+      const attrs = el.attrs || [];
+      const size = 36 + attrs.length * 20;
+      const startBuf = Buffer.alloc(size);
+      startBuf.writeUInt16LE(0x0102, 0);
+      startBuf.writeUInt16LE(16, 2);
+      startBuf.writeUInt32LE(size, 4);
+      startBuf.writeInt32LE(-1, 16);
+      startBuf.writeUInt32LE(strings.indexOf(el.tag), 20);
+      startBuf.writeUInt16LE(20, 24); // attrStart
+      startBuf.writeUInt16LE(20, 26); // attrSize
+      startBuf.writeUInt16LE(attrs.length, 28);
+      attrs.forEach((a, idx) => {
+        const off = 36 + idx * 20;
+        startBuf.writeInt32LE(-1, off);
+        startBuf.writeUInt32LE(strings.indexOf(a.name), off + 4);
+        if (a.type === 'bool') {
+          startBuf.writeInt32LE(-1, off + 8);
+          startBuf.writeUInt16LE(8, off + 12);
+          startBuf[off + 15] = 0x12; // TYPE_INT_BOOLEAN
+          startBuf.writeInt32LE(a.value ? -1 : 0, off + 16);
+        } else {
+          const valIdx = strings.indexOf(a.value);
+          startBuf.writeInt32LE(valIdx, off + 8);
+          startBuf.writeUInt16LE(8, off + 12);
+          startBuf[off + 15] = 0x03; // TYPE_STRING
+          startBuf.writeInt32LE(valIdx, off + 16);
+        }
+      });
+      bodyChunks.push(startBuf);
+    }
+  }
+  const body = Buffer.concat(bodyChunks);
+  const root = Buffer.alloc(8);
+  root.writeUInt16LE(0x0003, 0);
+  root.writeUInt16LE(8, 2);
+  root.writeUInt32LE(8 + body.length, 4);
+  return Buffer.concat([root, body]);
+}
+
+describe('ADAM Verify v3.0 — Binary AXML Decoder, Multi-Device Fleet, and iOS WDA + IPA Auditor', () => {
+  it('decodes real Android Binary AXML network_security_config and flags cleartext + user CA trust in prod', () => {
+    const axml = buildMinimalBinaryAxml(
+      ['network-security-config', 'base-config', 'cleartextTrafficPermitted', 'trust-anchors', 'certificates', 'src', 'user'],
+      [
+        { tag: 'network-security-config' },
+        { tag: 'base-config', attrs: [{ name: 'cleartextTrafficPermitted', type: 'bool', value: true }] },
+        { tag: 'trust-anchors' },
+        { tag: 'certificates', attrs: [{ name: 'src', type: 'string', value: 'user' }] },
+        { tag: 'certificates', end: true },
+        { tag: 'trust-anchors', end: true },
+        { tag: 'base-config', end: true },
+        { tag: 'network-security-config', end: true }
+      ]
+    );
+    const decoded = decodeBinaryAxml(axml);
+    assert.equal(decoded.ok, true);
+    assert.equal(decoded.format, 'binary-axml');
+    assert.ok(decoded.xml.includes('cleartextTrafficPermitted="true"'));
+    assert.ok(decoded.xml.includes('src="user"'));
+
+    const nscAudit = auditNetworkSecurityConfig(decoded);
+    assert.equal(nscAudit.baseCleartextPermitted, true);
+    assert.equal(nscAudit.trustsUserCertsInProd, true);
+    const ids = nscAudit.findings.map((f) => f.id);
+    assert.ok(ids.includes('NSC-BASE-CLEARTEXT-TRUE'));
+    assert.ok(ids.includes('NSC-USER-CA-TRUSTED-IN-PROD'));
+
+    // Also verify end-to-end inside ApkStaticAnalyzer
+    const apk = buildStoredZip([{ name: 'res/xml/network_security_config.xml', content: axml }]);
+    const res = analyzeApkBuffer(apk);
+    assert.equal(res.hasNetworkSecurityConfig, true);
+    assert.equal(res.networkSecurityConfigAudit.baseCleartextPermitted, true);
+    assert.ok(res.findings.some((f) => f.id === 'NSC-USER-CA-TRUSTED-IN-PROD'));
+  });
+
+  it('orchestrates parallel multi-device fleet execution and writes FLEET_REPORT.html', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-fleet-test-'));
+    const makeDeviceFetch = (shouldPass) => async (url) => {
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.demo.app',
+            windowId: 1,
+            nodes: shouldPass
+              ? [{ nodeId: '0.1', className: 'android.widget.TextView', text: 'Ready', contentDescription: '', resourceId: 'ready', clickable: false, editable: false, visible: true }]
+              : []
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    try {
+      const suite = {
+        name: 'Fleet Smoke',
+        captureScreenshots: false,
+        captureDeviceTelemetry: false,
+        runSecurityAudit: false,
+        deepProfile: false,
+        cases: [{ id: 'f1', title: 'Check Ready', mode: 'ui-flow', steps: [{ op: 'assertVisible', selector: { resourceId: 'ready' }, timeoutMs: 20 }], expect: { status: 'completed', verified: true } }]
+      };
+      const { fleetSummary, outputDir } = await runFleetSuite(
+        suite,
+        [
+          { id: 'pixel-8', label: 'Pixel 8', bridgeUrl: 'http://127.0.0.1:8765', token: 't1', fetchImpl: makeDeviceFetch(true) },
+          { id: 'xiaomi-14', label: 'Xiaomi 14', bridgeUrl: 'http://127.0.0.1:8766', token: 't2', fetchImpl: makeDeviceFetch(true) },
+          { id: 'samsung-s24', label: 'Galaxy S24', bridgeUrl: 'http://127.0.0.1:8767', token: 't3', fetchImpl: makeDeviceFetch(false) }
+        ],
+        { outputDir: tmpDir, pollIntervalMs: 5, disableDeepProfile: true }
+      );
+      assert.equal(fleetSummary.totalDevices, 3);
+      assert.equal(fleetSummary.devicesPassed, 2);
+      assert.equal(fleetSummary.devicesFailed, 1);
+      assert.equal(fleetSummary.verdict, 'FLEET_FAIL');
+      assert.equal(fs.existsSync(path.join(outputDir, 'FLEET_REPORT.html')), true);
+      assert.equal(fs.existsSync(path.join(outputDir, 'pixel-8', 'JUNIT.xml')), true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('executes iOS WebDriverAgent (XCUITest) flows with secret masking and audits .ipa archives', async () => {
+    const wdaCalls = [];
+    const mockWdaFetch = async (url, init = {}) => {
+      wdaCalls.push({ method: init.method || 'GET', url, body: init.body ? JSON.parse(init.body) : null });
+      if (url.endsWith('/screenshot')) {
+        return { ok: true, status: 200, json: async () => ({ value: Buffer.from('FAKE_PNG').toString('base64') }) };
+      }
+      if (url.endsWith('/session') && init.method === 'POST') {
+        return { ok: true, status: 200, json: async () => ({ sessionId: 'ios-sess-1', value: { sessionId: 'ios-sess-1' } }) };
+      }
+      if (url.includes('/element') && !url.endsWith('/click') && !url.endsWith('/value')) {
+        return { ok: true, status: 200, json: async () => ({ value: { ELEMENT: 'el-100' } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ value: null }) };
+    };
+
+    const normalized = normalizeWdaTree({
+      type: 'XCUIElementTypeApplication',
+      name: 'DemoIOS',
+      children: [{ type: 'XCUIElementTypeSecureTextField', name: 'pinField', label: 'PIN', isVisible: '1', rect: { x: 10, y: 20, width: 200, height: 40 } }]
+    });
+    assert.equal(normalized[1].password, true);
+    assert.equal(normalized[1].editable, true);
+
+    const runner = new AdamVerifyRunner({ wdaUrl: 'http://127.0.0.1:8100', fetchImpl: mockWdaFetch });
+    const { report } = await runner.runSuite({
+      name: 'iOS WDA Suite',
+      platform: 'ios',
+      appUnderTest: 'Demo iOS App',
+      captureScreenshots: true,
+      cases: [
+        {
+          id: 'ios-01',
+          steps: [
+            { op: 'launchApp', bundleId: 'com.demo.ios' },
+            { op: 'typeText', selector: { accessibilityId: 'pinField' }, text: '${IOS_SECRET}' },
+            { op: 'tap', selector: { textContains: 'Login' } },
+            { op: 'scroll', direction: 'forward' },
+            { op: 'navigateHome' }
+          ],
+          expect: { status: 'completed', verified: true, minSteps: 5 }
+        }
+      ]
+    }, { pollIntervalMs: 5, env: { IOS_SECRET: '554433-IOS-SECRET' } });
+
+    assert.equal(report.summary.verdict, 'PASS_VERIFIED');
+    assert.equal(JSON.stringify(report).includes('554433-IOS-SECRET'), false);
+    assert.ok(wdaCalls.some((c) => c.url.endsWith('/session/ios-sess-1/element/el-100/click')));
+    assert.ok(wdaCalls.some((c) => c.url.endsWith('/wda/homescreen')));
+
+    // Also test cross-platform .ipa static analyzer
+    const ipaBuf = buildStoredZip([
+      {
+        name: 'Payload/Demo.app/Info.plist',
+        content: '<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.demo.ios</string><key>CFBundleShortVersionString</key><string>3.1.0</string><key>NSAllowsArbitraryLoads</key><true/><key>NSCameraUsageDescription</key><string>Scan</string></dict></plist>'
+      },
+      {
+        name: 'Payload/Demo.app/embedded.mobileprovision',
+        content: '<plist><dict><key>get-task-allow</key><true/></dict></plist>'
+      },
+      {
+        name: 'Payload/Demo.app/Frameworks/FirebaseCore.framework/FirebaseCore',
+        content: Buffer.alloc(64)
+      }
+    ]);
+    const ipaAudit = analyzeIpaBuffer(ipaBuf, { ipaPath: 'Demo.ipa' });
+    assert.equal(ipaAudit.bundleId, 'com.demo.ios');
+    assert.equal(ipaAudit.flags.debugGetTaskAllow, true);
+    assert.equal(ipaAudit.flags.atsAllowsArbitraryLoads, true);
+    assert.ok(ipaAudit.frameworks.includes('FirebaseCore.framework'));
+    assert.ok(ipaAudit.findings.some((f) => f.id === 'IOS-MASVS-DEBUG-ENTITLEMENT'));
+    assert.ok(ipaAudit.findings.some((f) => f.id === 'IOS-MASVS-ATS-ARBITRARY-LOADS'));
   });
 });

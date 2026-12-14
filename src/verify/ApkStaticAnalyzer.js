@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
+import { decodeBinaryAxml, auditNetworkSecurityConfig } from './BinaryAxmlDecoder.js';
 
 const EOCD_SIG = 0x06054b50;
 const CD_SIG = 0x02014b50;
@@ -230,6 +231,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
   const abiBytes = {};
   let hasV1Signature = false;
   let hasNetworkSecurityConfig = false;
+  let networkSecurityConfigAudit = null;
   const hasApkSigningBlock = buf.includes(Buffer.from('APK Sig Block 42', 'ascii'));
 
   const largestEntries = [...entries]
@@ -303,7 +305,20 @@ export function analyzeApkBuffer(buf, metadata = {}) {
       assetsBytes += e.compressedSize;
     } else if (e.name.startsWith('res/')) {
       resBytes += e.compressedSize;
-      if (/network_security/i.test(e.name)) hasNetworkSecurityConfig = true;
+      if (/network_security/i.test(e.name)) {
+        hasNetworkSecurityConfig = true;
+        const nscBuf = extractZipEntryBuffer(buf, e, 256 * 1024);
+        if (nscBuf) {
+          const decoded = decodeBinaryAxml(nscBuf);
+          if (decoded.ok) {
+            networkSecurityConfigAudit = {
+              file: e.name,
+              format: decoded.format,
+              ...auditNetworkSecurityConfig(decoded)
+            };
+          }
+        }
+      }
     } else if (e.name.startsWith('lib/')) {
       libBytes += e.compressedSize;
       const parts = e.name.split('/');
@@ -373,6 +388,10 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     });
   }
 
+  if (networkSecurityConfigAudit?.findings?.length) {
+    findings.push(...networkSecurityConfigAudit.findings);
+  }
+
   if (!hasApkSigningBlock) {
     findings.push({
       id: 'STATIC-NO-V2-SIGNING',
@@ -433,6 +452,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
       v2OrV3SigningBlock: hasApkSigningBlock
     },
     hasNetworkSecurityConfig,
+    networkSecurityConfigAudit,
     cleartextResourceHosts: [...httpHosts].slice(0, 20),
     secretHygieneHits: secretFindings,
     findings
