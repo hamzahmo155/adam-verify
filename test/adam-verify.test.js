@@ -9,7 +9,7 @@ import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
 import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml, dispatchReleaseDiffAlerts } from '../src/verify/ReleaseDiffEngine.js';
 import { normalizeArabicDigits, parseMeminfo, parseGfxinfo, parsePackageDeepIntel, parseAppLogcat } from '../src/verify/DeepDeviceProfiler.js';
-import { analyzeApkBuffer } from '../src/verify/ApkStaticAnalyzer.js';
+import { analyzeApkBuffer, extractDexStrings } from '../src/verify/ApkStaticAnalyzer.js';
 import { renderJUnitXml } from '../src/verify/JUnitReportGenerator.js';
 import { compareAuditRuns, renderQualityDiffHtml } from '../src/verify/RunQualityDiff.js';
 import { createStudioServer } from '../src/verify/StudioServer.js';
@@ -985,9 +985,87 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
 
       const trav = await fetch(`http://127.0.0.1:${port}/reports/..%2F..%2Fpackage.json`);
       assert.equal(trav.status, 403);
+
+      // Test live POST /api/run execution inside Studio
+      const mockRunner = {
+        runSuite: async (suite, opts) => {
+          fs.mkdirSync(opts.outputDir, { recursive: true });
+          fs.writeFileSync(path.join(opts.outputDir, 'REPORT.html'), '<html>ran</html>');
+          fs.writeFileSync(path.join(opts.outputDir, 'JUNIT.xml'), '<testsuites/>');
+          return {
+            report: { runId: opts.runId, summary: { verdict: 'PASS_VERIFIED', passed: 1, total: 1 } },
+            evidenceSha256: 'deadbeef'
+          };
+        }
+      };
+      const server2 = createStudioServer({ reportsDir: tmpDir, runner: mockRunner, disableDeepProfile: true });
+      await new Promise((resolve) => server2.listen(0, '127.0.0.1', resolve));
+      const port2 = server2.address().port;
+      try {
+        const runRes = await (await fetch(`http://127.0.0.1:${port2}/api/run`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'Live Studio Run', cases: [{ id: 's1', steps: [] }] })
+        })).json();
+        assert.equal(runRes.ok, true);
+        assert.equal(runRes.verdict, 'PASS_VERIFIED');
+        assert.ok(runRes.htmlUrl.endsWith('/REPORT.html'));
+        assert.equal((await fetch(`http://127.0.0.1:${port2}${runRes.htmlUrl}`)).status, 200);
+      } finally {
+        server2.close();
+      }
     } finally {
       server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('extracts real Android DEX string pool and flags AES/ECB, TLS bypass, WebView risks, SDKs, and redacted secrets', () => {
+    const dexStrings = [
+      'AES/ECB/PKCS5Padding',
+      'AllowAllHostnameVerifier',
+      'setAllowUniversalAccessFromFileURLs',
+      'Lcom/google/firebase/FirebaseApp;',
+      'Landroidx/compose/runtime/Composer;',
+      'http://legacy-api.demo.test/v1/login',
+      'AIzaSyDummyTestKey1234567890abcdefghijk'
+    ];
+    // Build a valid minimal DEX v035 binary buffer
+    const headerSize = 112;
+    const idsOff = headerSize;
+    const idsSize = dexStrings.length * 4;
+    let dataOff = idsOff + idsSize;
+    const offsets = [];
+    const dataChunks = [];
+    for (const str of dexStrings) {
+      offsets.push(dataOff);
+      const b = Buffer.from(str, 'utf8');
+      const entry = Buffer.concat([Buffer.from([b.length]), b, Buffer.from([0])]);
+      dataChunks.push(entry);
+      dataOff += entry.length;
+    }
+    const header = Buffer.alloc(headerSize);
+    header.write('dex\n035\0', 0, 'ascii');
+    header.writeUInt32LE(dexStrings.length, 56);
+    header.writeUInt32LE(idsOff, 60);
+    const idTable = Buffer.alloc(idsSize);
+    offsets.forEach((off, idx) => idTable.writeUInt32LE(off, idx * 4));
+    const dexBuf = Buffer.concat([header, idTable, ...dataChunks]);
+
+    const parsed = extractDexStrings(dexBuf);
+    assert.deepEqual(parsed, dexStrings);
+
+    const apkBuf = buildStoredZip([{ name: 'classes.dex', content: dexBuf }]);
+    const audit = analyzeApkBuffer(apkBuf, { packageName: 'com.dex.test' });
+    assert.equal(audit.dexAnalysis.dexFilesScanned, 1);
+    assert.equal(audit.dexAnalysis.totalDexStringsScanned, dexStrings.length);
+    const ids = audit.findings.map((f) => f.id);
+    assert.ok(ids.includes('MASVS-CRYPTO-ECB'));
+    assert.ok(ids.includes('MASVS-NETWORK-TLS-BYPASS'));
+    assert.ok(ids.includes('MASVS-CODE-WEBVIEW-UNIVERSAL-FILE'));
+    assert.ok(ids.includes('STATIC-GOOGLE-API-KEY'));
+    assert.ok(ids.includes('STATIC-CLEARTEXT-HOSTS'));
+    assert.ok(audit.dexAnalysis.detectedSdks.some((s) => s.name.includes('Jetpack Compose')));
+    assert.equal(JSON.stringify(audit).includes('AIzaSyDummyTestKey1234567890abcdefghijk'), false);
   });
 });

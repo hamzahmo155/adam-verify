@@ -220,7 +220,7 @@ function renderApkStaticSection(apk) {
       </div>
     </div>
     <div class="meta-grid">
-      <div><span>ملفات DEX</span><code>${apk.structure.dexCount} (${apk.structure.dexUncompressedMb} MB)</code></div>
+      <div><span>ملفات DEX</span><code>${apk.structure.dexCount} (${apk.structure.dexUncompressedMb} MB • ${apk.dexAnalysis?.totalDexStringsScanned ?? 0} نص مفحوص)</code></div>
       <div><span>الموارد / الأصول</span><code>res: ${apk.structure.resCompressedMb}MB • assets: ${apk.structure.assetsCompressedMb}MB</code></div>
       <div><span>توقيع v2/v3 Block</span><code>${apk.signingScheme?.v2OrV3SigningBlock ? '✅ مفعّل' : '⚠️ غير مرصود'}</code></div>
       <div><span>ملف network_security_config</span><code>${apk.hasNetworkSecurityConfig ? '✅ موجود' : 'غير موجود صراحةً'}</code></div>

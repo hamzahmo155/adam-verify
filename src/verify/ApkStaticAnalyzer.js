@@ -1,12 +1,16 @@
 /**
- * ApkStaticAnalyzer — Zero-dependency local Android APK defensive static analyzer.
+ * ApkStaticAnalyzer — Zero-dependency local Android APK defensive static analyzer (v2).
  *
- * Parses APK ZIP central directory directly using Node.js built-ins (node:fs, node:zlib)
- * without external binaries or npm dependencies:
+ * Parses BOTH the APK ZIP Central Directory AND real Android DEX string pools
+ * (`classes*.dex` via header + ULEB128 string_ids) using pure Node.js built-ins:
  * - APK size & bloat breakdown (DEX count/MB, native ABIs, resources, assets, largest entries)
- * - Signing artifact check (META-INF v1/v2 markers) & network_security_config presence
- * - Defensive hygiene scan for accidentally bundled secret patterns & cleartext http:// URLs
- *   (ALL matched secret values are strictly redacted before returning—never leaked).
+ * - Signing scheme check (v1 JAR + v2/v3 APK Sig Block 42) & network_security_config presence
+ * - Real DEX String-Pool Scan for:
+ *   • Bundled secret patterns (strictly masked as ***REDACTED***)
+ *   • Hardcoded cleartext http:// URLs compiled into Java/Kotlin code
+ *   • OWASP MASVS security anti-patterns (AES/ECB, AllowAllHostnameVerifier,
+ *     WebView universal file access, addJavascriptInterface, dynamic DexClassLoader)
+ *   • Offline third-party SDK/tracker inventory from DEX class descriptors (zero ADB needed)
  */
 
 import fs from 'node:fs';
@@ -29,9 +33,6 @@ function maskSecret(val) {
   return `${s.slice(0, 6)}...***REDACTED***`;
 }
 
-/**
- * Reads ZIP Central Directory entries from a Buffer (no external zip library required).
- */
 export function listZipEntries(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 22) {
     throw new Error('INVALID_APK_BUFFER');
@@ -62,19 +63,13 @@ export function listZipEntries(buf) {
     const localHeaderOffset = buf.readUInt32LE(pos + 42);
     const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
 
-    entries.push({
-      name,
-      method,
-      compressedSize,
-      uncompressedSize,
-      localHeaderOffset
-    });
+    entries.push({ name, method, compressedSize, uncompressedSize, localHeaderOffset });
     pos += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
 }
 
-export function extractZipEntryBuffer(buf, entry, maxBytes = 2 * 1024 * 1024) {
+export function extractZipEntryBuffer(buf, entry, maxBytes = 16 * 1024 * 1024) {
   if (!entry || entry.uncompressedSize > maxBytes) return null;
   const off = entry.localHeaderOffset;
   if (off + 30 > buf.length || buf.readUInt32LE(off) !== LFH_SIG) return null;
@@ -96,15 +91,109 @@ export function extractZipEntryBuffer(buf, entry, maxBytes = 2 * 1024 * 1024) {
   return null;
 }
 
+/**
+ * Decodes Android DEX `string_ids` pool (magic `dex\n03x\0`) cleanly in pure JS.
+ * Returns up to `maxStrings` real UTF-8/MUTF-8 strings from the DEX file.
+ */
+export function extractDexStrings(dexBuf, maxStrings = 65000) {
+  if (!Buffer.isBuffer(dexBuf) || dexBuf.length < 112) return [];
+  if (dexBuf.subarray(0, 4).toString('ascii') !== 'dex\n') return [];
+
+  const stringIdsSize = dexBuf.readUInt32LE(56);
+  const stringIdsOff = dexBuf.readUInt32LE(60);
+  if (stringIdsSize === 0 || stringIdsOff + stringIdsSize * 4 > dexBuf.length) return [];
+
+  const limit = Math.min(stringIdsSize, maxStrings);
+  const out = [];
+  for (let i = 0; i < limit; i++) {
+    const strDataOff = dexBuf.readUInt32LE(stringIdsOff + i * 4);
+    if (strDataOff >= dexBuf.length) continue;
+
+    // Skip ULEB128 utf16_size (1..5 bytes)
+    let p = strDataOff;
+    for (let k = 0; k < 5 && p < dexBuf.length; k++) {
+      const b = dexBuf[p++];
+      if ((b & 0x80) === 0) break;
+    }
+    // Find null terminator (capped at 512 bytes per string for speed & safety)
+    let end = p;
+    const cap = Math.min(dexBuf.length, p + 512);
+    while (end < cap && dexBuf[end] !== 0) end++;
+    if (end > p) {
+      out.push(dexBuf.subarray(p, end).toString('utf8'));
+    }
+  }
+  return out;
+}
+
 const SECRET_RULES = [
-  { id: 'STATIC-PRIVATE-KEY', severity: 'CRITICAL', title: 'مفتاح خاص مضمّن داخل الحزمة (Private Key)', regex: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----/g },
-  { id: 'STATIC-AWS-KEY', severity: 'CRITICAL', title: 'مفتاح AWS Access Key محتمل داخل موارد التطبيق', regex: /\bAKIA[0-9A-Z]{16}\b/g },
-  { id: 'STATIC-STRIPE-SECRET', severity: 'CRITICAL', title: 'مفتاح Stripe سري إنتاجي (sk_live_)', regex: /\bsk_live_[0-9A-Za-z]{16,}\b/g },
-  { id: 'STATIC-GOOGLE-API-KEY', severity: 'MEDIUM', title: 'مفتاح Google API (AIza...) مضمّن في موارد التطبيق', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
-  { id: 'STATIC-FIREBASE-DB', severity: 'LOW', title: 'رابط قاعدة بيانات Firebase Realtime مضمّن', regex: /https:\/\/[a-z0-9-]+\.firebaseio\.com\b/gi }
+  { id: 'STATIC-PRIVATE-KEY', severity: 'CRITICAL', title: 'مفتاح خاص مضمّن داخل الحزمة (Private Key)', regex: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----/ },
+  { id: 'STATIC-AWS-KEY', severity: 'CRITICAL', title: 'مفتاح AWS Access Key محتمل داخل الحزمة', regex: /\bAKIA[0-9A-Z]{16}\b/ },
+  { id: 'STATIC-STRIPE-SECRET', severity: 'CRITICAL', title: 'مفتاح Stripe سري إنتاجي (sk_live_)', regex: /\bsk_live_[0-9A-Za-z]{16,}\b/ },
+  { id: 'STATIC-GOOGLE-API-KEY', severity: 'MEDIUM', title: 'مفتاح Google API (AIza...) مضمّن في الحزمة', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { id: 'STATIC-FIREBASE-DB', severity: 'LOW', title: 'رابط قاعدة بيانات Firebase Realtime مضمّن', regex: /https:\/\/[a-z0-9-]+\.firebaseio\.com\b/i }
 ];
 
-const CLEARTEXT_URL_RE = /\bhttp:\/\/([a-z0-9.-]+\.[a-z]{2,})(?:\/[^\s"'<>\\)]*)?/gi;
+const DEX_ANTIPATTERN_RULES = [
+  {
+    id: 'MASVS-CRYPTO-ECB',
+    severity: 'HIGH',
+    title: 'استخدام نمط التشفير الضعيف AES/ECB أو DES/ECB داخل الكود',
+    impact: 'نمط ECB يكشف الأنماط المتكررة في البيانات المشفرة ولا يحقق سرية دلالية.',
+    recommendation: 'استبدل AES/ECB بـ AES/GCM/NoPadding مع مفتاح في Android Keystore.',
+    match: (s) => /^(AES|DES|DESede)\/ECB(\/|$)/i.test(s)
+  },
+  {
+    id: 'MASVS-NETWORK-TLS-BYPASS',
+    severity: 'HIGH',
+    title: 'رصد مؤشر تجاوز التحقق من شهادات SSL/TLS داخل الحزمة (AllowAllHostnameVerifier / TrustAll)',
+    impact: 'تعطيل التحقق من شهادة الخادم يفتح التطبيق لهجمات انتحال الخادم (MITM).',
+    recommendation: 'أزل أي HostnameVerifier أو TrustManager مخصّص يقبل جميع الشهادات واستخدم التحقق الافتراضي لـ TLS.',
+    match: (s) => s === 'ALLOW_ALL_HOSTNAME_VERIFIER' || s.includes('AllowAllHostnameVerifier') || /TrustAll(Certs|X509)/i.test(s)
+  },
+  {
+    id: 'MASVS-CODE-WEBVIEW-UNIVERSAL-FILE',
+    severity: 'HIGH',
+    title: 'رصد استخدام setAllowUniversalAccessFromFileURLs في WebView',
+    impact: 'يسمح لسكربتات الصفحات المحلية داخل WebView بقراءة ملفات داخلية أخرى للتطبيق.',
+    recommendation: 'اضبط setAllowUniversalAccessFromFileURLs(false) وsetAllowFileAccessFromFileURLs(false).',
+    match: (s) => s === 'setAllowUniversalAccessFromFileURLs'
+  },
+  {
+    id: 'MASVS-CODE-WEBVIEW-JS-BRIDGE',
+    severity: 'LOW',
+    title: 'التطبيق يستخدم WebView JavaScript Bridge (addJavascriptInterface)',
+    impact: 'يعرض دوال Java/Kotlin للـ JavaScript داخل WebView إن تم تحميل صفحات غير موثوقة.',
+    recommendation: 'تأكد من تحميل نطاقات HTTPS موثوقة فقط وتقييد الدوال المعلّمة بـ @JavascriptInterface.',
+    match: (s) => s === 'addJavascriptInterface'
+  },
+  {
+    id: 'MASVS-CODE-DYNAMIC-DEX',
+    severity: 'LOW',
+    title: 'رصد تحميل كود ديناميكي (DexClassLoader)',
+    impact: 'تحميل ملفات DEX خارجية يزيد سطح المخاطر إن لم يتم التحقق من سلامة مصدرها وتوقيعها.',
+    recommendation: 'تحقق من أن أي تحميل ديناميكي محصور في مكتبات رسمية موقّعة أو أزله إن لم يكن ضرورياً.',
+    match: (s) => s === 'Ldalvik/system/DexClassLoader;'
+  }
+];
+
+const DEX_SDK_SIGNATURES = [
+  { name: 'Firebase (Messaging / Analytics)', category: 'Analytics & Push', prefix: 'Lcom/google/firebase/' },
+  { name: 'Facebook / Meta SDK', category: 'Social & Tracking', prefix: 'Lcom/facebook/' },
+  { name: 'AppsFlyer Attribution', category: 'Attribution / Tracking', prefix: 'Lcom/appsflyer/' },
+  { name: 'Adjust Attribution', category: 'Attribution / Tracking', prefix: 'Lcom/adjust/sdk/' },
+  { name: 'Sentry Crash Tracking', category: 'Crash Reporting', prefix: 'Lio/sentry/' },
+  { name: 'Huawei HMS Core', category: 'Device Services', prefix: 'Lcom/huawei/hms/' },
+  { name: 'Amazon IVS Streaming', category: 'Video Streaming', prefix: 'Lcom/amazonaws/ivs/' },
+  { name: 'Google Ads / AdMob', category: 'Advertising', prefix: 'Lcom/google/android/gms/ads/' },
+  { name: 'Flutter Engine', category: 'UI Framework', prefix: 'Lio/flutter/' },
+  { name: 'React Native', category: 'UI Framework', prefix: 'Lcom/facebook/react/' },
+  { name: 'Jetpack Compose', category: 'UI Framework', prefix: 'Landroidx/compose/' },
+  { name: 'OkHttp / Retrofit', category: 'Networking', prefix: 'Lokhttp3/' }
+];
+
+const CLEARTEXT_URL_RE = /^http:\/\/([a-z0-9.-]+\.[a-z]{2,})(?:\/|$|:)/i;
+const TEXT_CLEARTEXT_URL_RE = /\bhttp:\/\/([a-z0-9.-]+\.[a-z]{2,})(?:\/[^\s"'<>\\)]*)?/gi;
 const IGNORED_HTTP_HOSTS = new Set([
   'schemas.android.com',
   'schemas.openxmlformats.org',
@@ -114,12 +203,16 @@ const IGNORED_HTTP_HOSTS = new Set([
   'ns.adobe.com',
   'purl.org',
   'example.com',
+  'example.org',
   'localhost',
   '127.0.0.1',
   'apache.org',
   'www.apache.org',
   'opensource.org',
-  'creativecommons.org'
+  'creativecommons.org',
+  'xmlpull.org',
+  'java.sun.com',
+  'jcp.org'
 ]);
 
 const TEXT_SCAN_EXT_RE = /\.(json|properties|xml|txt|js|html|css|cfg|conf|env|yml|yaml|pem|key)$/i;
@@ -129,13 +222,15 @@ export function analyzeApkBuffer(buf, metadata = {}) {
 
   let dexCount = 0;
   let dexBytes = 0;
+  let dexFilesScanned = 0;
+  let totalDexStringsScanned = 0;
   let assetsBytes = 0;
   let resBytes = 0;
   let libBytes = 0;
   const abiBytes = {};
   let hasV1Signature = false;
   let hasNetworkSecurityConfig = false;
-  let hasApkSigningBlock = buf.includes(Buffer.from('APK Sig Block 42', 'ascii'));
+  const hasApkSigningBlock = buf.includes(Buffer.from('APK Sig Block 42', 'ascii'));
 
   const largestEntries = [...entries]
     .sort((a, b) => b.compressedSize - a.compressedSize)
@@ -143,6 +238,8 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     .map((e) => ({ name: e.name, compressedMb: round2(e.compressedSize / 1048576), uncompressedMb: round2(e.uncompressedSize / 1048576) }));
 
   const secretHitsMap = new Map();
+  const antiPatternHitsMap = new Map();
+  const detectedSdksMap = new Map();
   const httpHosts = new Set();
   let filesScannedForHygiene = 0;
 
@@ -150,6 +247,58 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     if (/^classes\d*\.dex$/i.test(e.name)) {
       dexCount++;
       dexBytes += e.uncompressedSize;
+      // Extract and inspect real DEX string pool (up to first 8 DEX files / 16MB each for speed)
+      if (dexFilesScanned < 8 && e.uncompressedSize <= 16 * 1024 * 1024) {
+        const dexBuf = extractZipEntryBuffer(buf, e, 16 * 1024 * 1024);
+        if (dexBuf) {
+          const strings = extractDexStrings(dexBuf, 60000);
+          if (strings.length > 0) {
+            dexFilesScanned++;
+            totalDexStringsScanned += strings.length;
+            for (const s of strings) {
+              // 1) SDK / Framework detection from class descriptors
+              if (s.startsWith('L')) {
+                for (const sdk of DEX_SDK_SIGNATURES) {
+                  if (!detectedSdksMap.has(sdk.name) && s.startsWith(sdk.prefix)) {
+                    detectedSdksMap.set(sdk.name, { name: sdk.name, category: sdk.category });
+                  }
+                }
+              }
+              // 2) Security anti-patterns in bytecode strings/methods
+              for (const ap of DEX_ANTIPATTERN_RULES) {
+                if (!antiPatternHitsMap.has(ap.id) && ap.match(s)) {
+                  antiPatternHitsMap.set(ap.id, { ...ap, source: e.name });
+                }
+              }
+              // 3) Hardcoded secret literals
+              if (s.length >= 16 && s.length <= 256) {
+                for (const rule of SECRET_RULES) {
+                  const m = rule.regex.exec(s);
+                  if (m && !secretHitsMap.has(`${rule.id}:${e.name}`)) {
+                    secretHitsMap.set(`${rule.id}:${e.name}`, {
+                      id: rule.id,
+                      severity: rule.severity,
+                      title: rule.title,
+                      file: e.name,
+                      preview: maskSecret(m[0])
+                    });
+                  }
+                }
+              }
+              // 4) Hardcoded cleartext http:// URLs
+              if (s.startsWith('http://') && s.length <= 200) {
+                const um = CLEARTEXT_URL_RE.exec(s);
+                if (um) {
+                  const host = um[1].toLowerCase();
+                  if (!IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
+                    httpHosts.add(host);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     } else if (e.name.startsWith('assets/')) {
       assetsBytes += e.compressedSize;
     } else if (e.name.startsWith('res/')) {
@@ -158,14 +307,11 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     } else if (e.name.startsWith('lib/')) {
       libBytes += e.compressedSize;
       const parts = e.name.split('/');
-      if (parts.length >= 2) {
-        abiBytes[parts[1]] = (abiBytes[parts[1]] || 0) + e.compressedSize;
-      }
+      if (parts.length >= 2) abiBytes[parts[1]] = (abiBytes[parts[1]] || 0) + e.compressedSize;
     } else if (/^META-INF\/.+\.(RSA|DSA|EC)$/i.test(e.name)) {
       hasV1Signature = true;
     }
 
-    // Defensive hygiene scan of small text/config resources (never decompiles proprietary DEX code)
     const shouldScanText =
       filesScannedForHygiene < 120 &&
       e.uncompressedSize > 0 &&
@@ -178,7 +324,6 @@ export function analyzeApkBuffer(buf, metadata = {}) {
         filesScannedForHygiene++;
         const text = contentBuf.toString('utf8');
         for (const rule of SECRET_RULES) {
-          rule.regex.lastIndex = 0;
           const m = rule.regex.exec(text);
           if (m && !secretHitsMap.has(`${rule.id}:${e.name}`)) {
             secretHitsMap.set(`${rule.id}:${e.name}`, {
@@ -190,11 +335,11 @@ export function analyzeApkBuffer(buf, metadata = {}) {
             });
           }
         }
-        CLEARTEXT_URL_RE.lastIndex = 0;
+        TEXT_CLEARTEXT_URL_RE.lastIndex = 0;
         let urlMatch;
-        while ((urlMatch = CLEARTEXT_URL_RE.exec(text)) !== null) {
+        while ((urlMatch = TEXT_CLEARTEXT_URL_RE.exec(text)) !== null) {
           const host = String(urlMatch[1] || '').toLowerCase();
-          if (host && !IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org')) {
+          if (host && !IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
             httpHosts.add(host);
           }
         }
@@ -204,6 +349,8 @@ export function analyzeApkBuffer(buf, metadata = {}) {
 
   const abis = Object.entries(abiBytes).map(([abi, bytes]) => ({ abi, compressedMb: round2(bytes / 1048576) }));
   const secretFindings = [...secretHitsMap.values()];
+  const antiPatternFindings = [...antiPatternHitsMap.values()].map(({ match: _m, ...rest }) => rest);
+  const detectedSdks = [...detectedSdksMap.values()];
   const findings = [];
 
   for (const sf of secretFindings) {
@@ -213,6 +360,16 @@ export function analyzeApkBuffer(buf, metadata = {}) {
       title: `${sf.title} (${sf.file})`,
       impact: `تم رصد نمط حساس (${sf.preview}) داخل ملفات الحزمة المحلية؛ يجب التحقق من تقييده أو إزالته.`,
       recommendation: 'قيّد مفاتيح API بشهادة توقيع التطبيق واسم الحزمة، ولا تضمّن أي مفاتيح سرية داخل الـ APK.'
+    });
+  }
+
+  for (const ap of antiPatternFindings) {
+    findings.push({
+      id: ap.id,
+      severity: ap.severity,
+      title: `${ap.title} (${ap.source})`,
+      impact: ap.impact,
+      recommendation: ap.recommendation
     });
   }
 
@@ -241,19 +398,27 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     findings.push({
       id: 'STATIC-CLEARTEXT-HOSTS',
       severity: 'MEDIUM',
-      title: `روابط http:// غير مشفرة مرصودة في موارد الحزمة (${httpHosts.size} نطاقات): ${sampleHosts.join('، ')}`,
-      impact: 'وجود روابط HTTP صريحة في الأصول/الإعدادات قد يعرض الطلبات للتنصت على الشبكات العامة.',
+      title: `روابط http:// غير مشفرة مرصودة داخل الحزمة (${httpHosts.size} نطاقات): ${sampleHosts.join('، ')}`,
+      impact: 'وجود روابط HTTP صريحة في الكود أو الموارد قد يعرض الطلبات للتنصت على الشبكات العامة.',
       recommendation: 'حدّث جميع الروابط الداخلية إلى HTTPS وتحقق من ملف network_security_config.'
     });
   }
 
   return {
-    schema: 'adam.apk-static-audit.v1',
+    schema: 'adam.apk-static-audit.v2',
     packageName: metadata.packageName || null,
     apkPath: metadata.apkPath || null,
     totalApkMb: round2(buf.length / 1048576),
     entryCount: entries.length,
     filesScannedForHygiene,
+    dexAnalysis: {
+      dexCount,
+      dexFilesScanned,
+      totalDexStringsScanned,
+      dexUncompressedMb: round2(dexBytes / 1048576),
+      detectedSdks,
+      antiPatterns: antiPatternFindings
+    },
     structure: {
       dexCount,
       dexUncompressedMb: round2(dexBytes / 1048576),

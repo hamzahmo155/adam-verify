@@ -11,6 +11,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import AdamVerifyRunner from './AdamVerifyRunner.js';
 
 export function discoverReports(reportsDir) {
   const root = path.resolve(reportsDir);
@@ -168,13 +169,16 @@ function renderStudioHtml() {
       <button class="btn btn-sec" onclick="addLaunchStep()">+ إضافة فتح التطبيق الحالي</button>
       <button class="btn btn-sec" onclick="addScrollStep()">+ إضافة تمرير (Scroll)</button>
       <button class="btn btn-sec" onclick="addBackStep()">+ رجوع (Back)</button>
-      <button class="btn" style="background:#10b981;color:#fff" onclick="downloadSuite()">⬇️ تنزيل ملف suite.json</button>
+      <button class="btn" style="background:#10b981;color:#fff" onclick="downloadSuite()">⬇️ تنزيل suite.json</button>
+      <button class="btn" style="background:#f59e0b;color:#111827" onclick="runSuiteLive()">▶ تشغيل الاختبار حياً الآن</button>
       <span id="builder-pkg" style="color:var(--muted);font-size:13px"></span>
     </div>
+    <div id="run-status" style="margin-bottom:10px;font-size:13px"></div>
     <div class="builder-grid">
       <div class="box">
-        <strong>شاشة الهاتف الحية</strong>
+        <strong>شاشة الهاتف الحية (انقر مباشرة على أي عنصر!)</strong>
         <div id="shot-wrap" style="margin-top:8px;color:var(--muted);font-size:12px">اضغط «تحديث شاشة الهاتف» لالتقاط الواجهة الحالية.</div>
+        <div id="picked-node" style="margin-top:8px;font-size:12px"></div>
       </div>
       <div class="box">
         <strong>العناصر المرئية (انقر للإضافة للسيناريو)</strong>
@@ -270,8 +274,10 @@ async function refreshScreen() {
   document.getElementById('builder-pkg').textContent = 'الحزمة الحالية: ' + currentPkg;
   renderJson();
   if (data.screenshot && data.screenshot.base64) {
-    document.getElementById('shot-wrap').innerHTML = '<img class="screen-img" src="data:' + (data.screenshot.mimeType || 'image/jpeg') + ';base64,' + data.screenshot.base64 + '" />';
+    document.getElementById('shot-wrap').innerHTML = '<img id="live-img" class="screen-img" style="cursor:crosshair" onclick="pickByClick(event)" src="data:' + (data.screenshot.mimeType || 'image/jpeg') + ';base64,' + data.screenshot.base64 + '" />';
   }
+  const allVisible = (data.state.nodes || []).filter(n => n.visible && n.bounds);
+  window._allVisibleNodes = allVisible;
   const nodes = (data.state.nodes || []).filter(n => n.visible && (n.text || n.contentDescription || n.resourceId || n.clickable || n.editable)).slice(0, 40);
   window._liveNodes = nodes;
   document.getElementById('nodes-wrap').innerHTML = nodes.map((n, i) => {
@@ -300,6 +306,46 @@ function downloadSuite() {
   a.click();
 }
 
+window.pickByClick = function(ev) {
+  const img = ev.target;
+  const rect = img.getBoundingClientRect();
+  const nodes = window._allVisibleNodes || [];
+  if (!nodes.length) return;
+  let maxR = 1080, maxB = 2400;
+  for (const n of nodes) {
+    if (n.bounds.right > maxR) maxR = n.bounds.right;
+    if (n.bounds.bottom > maxB) maxB = n.bounds.bottom;
+  }
+  const x = ((ev.clientX - rect.left) / rect.width) * maxR;
+  const y = ((ev.clientY - rect.top) / rect.height) * maxB;
+  const hits = nodes.filter(n => x >= n.bounds.left && x <= n.bounds.right && y >= n.bounds.top && y <= n.bounds.bottom);
+  hits.sort((a, b) => ((a.bounds.right - a.bounds.left) * (a.bounds.bottom - a.bounds.top)) - ((b.bounds.right - b.bounds.left) * (b.bounds.bottom - b.bounds.top)));
+  const best = hits.find(n => n.clickable || n.editable || n.text || n.resourceId) || hits[0];
+  if (!best) return;
+  window._pickedNode = best;
+  const lbl = best.text || best.contentDescription || best.resourceId || (best.className || '').split('.').pop();
+  document.getElementById('picked-node').innerHTML =
+    '<div class="node-item"><strong>🎯 العنصر المحدد:</strong> ' + lbl + '<br/><code>' + (best.resourceId || '') + '</code><div style="margin-top:6px">' +
+    '<button class="btn" onclick="pushStep({op:\\'tap\\',selector:makeSelector(window._pickedNode),waitMs:900})">+ tap</button>' +
+    (best.editable ? '<button class="btn" onclick="pushStep({op:\\'typeText\\',selector:makeSelector(window._pickedNode),text:\\'قيمة_الاختبار\\',waitMs:500})">+ typeText</button>' : '') +
+    '<button class="btn btn-sec" onclick="pushStep({op:\\'assertVisible\\',selector:makeSelector(window._pickedNode)})">+ assert</button></div></div>';
+};
+
+async function runSuiteLive() {
+  const box = document.getElementById('run-status');
+  box.innerHTML = '⏳ جاري تنفيذ الحزمة حياً على الهاتف...';
+  try {
+    const suite = JSON.parse(document.getElementById('suite-json').value);
+    const res = await fetch('/api/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(suite) });
+    const data = await res.json();
+    if (!data.ok) { box.innerHTML = '<span style="color:#f87171">❌ خطأ: ' + (data.error || 'RUN_FAILED') + '</span>'; return; }
+    box.innerHTML = '✅ انتهى التنفيذ: <strong>' + data.verdict + ' (' + data.passed + '/' + data.total + ')</strong> • <a class="btn" href="' + data.htmlUrl + '" target="_blank">فتح REPORT.html</a> <a class="btn btn-sec" href="' + data.junitUrl + '" target="_blank">JUNIT.xml</a>';
+    loadReports();
+  } catch (e) {
+    box.innerHTML = '<span style="color:#f87171">❌ JSON غير صالح أو خطأ اتصال: ' + e.message + '</span>';
+  }
+}
+
 loadReports();
 </script>
 </body>
@@ -325,6 +371,42 @@ export function createStudioServer(options = {}) {
       if (pathname === '/api/reports') {
         res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
         return res.end(JSON.stringify(discoverReports(reportsDir)));
+      }
+
+      if (pathname === '/api/run' && req.method === 'POST') {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 512 * 1024) {
+            res.writeHead(413, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ ok: false, error: 'PAYLOAD_TOO_LARGE' }));
+          }
+          chunks.push(chunk);
+        }
+        const suite = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const runFolder = `studio-run-${Date.now()}`;
+        const runner = options.runner || new AdamVerifyRunner({
+          bridgeUrl,
+          token,
+          fetchImpl
+        });
+        const { report, evidenceSha256 } = await runner.runSuite(suite, {
+          runId: runFolder,
+          outputDir: path.join(reportsDir, runFolder),
+          disableDeepProfile: options.disableDeepProfile
+        });
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        return res.end(JSON.stringify({
+          ok: true,
+          runId: report.runId,
+          verdict: report.summary.verdict,
+          passed: report.summary.passed,
+          total: report.summary.total,
+          sha256: evidenceSha256,
+          htmlUrl: `/reports/${runFolder}/REPORT.html`,
+          junitUrl: `/reports/${runFolder}/JUNIT.xml`
+        }));
       }
 
       if (pathname === '/api/live-screen') {

@@ -21,8 +21,11 @@ import java.security.MessageDigest;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Defensive, read-only local Android client-side security & privacy auditor (v2).
@@ -130,6 +133,44 @@ public final class AppSecurityAuditor {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private static JSONObject inspectLocalApkZip(String sourceDir) {
+        JSONObject info = new JSONObject();
+        if (sourceDir == null || sourceDir.isEmpty()) return info;
+        File f = new File(sourceDir);
+        if (!f.exists() || !f.canRead()) return info;
+        int dexCount = 0;
+        int entryCount = 0;
+        boolean hasNetworkSecConfig = false;
+        boolean hasV1Sig = false;
+        Set<String> abis = new HashSet<>();
+        try (ZipFile zf = new ZipFile(f)) {
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                entryCount++;
+                String name = ze.getName();
+                if (name.startsWith("classes") && name.endsWith(".dex")) dexCount++;
+                else if (name.startsWith("res/") && name.toLowerCase().contains("network_security")) hasNetworkSecConfig = true;
+                else if (name.startsWith("META-INF/") && (name.endsWith(".RSA") || name.endsWith(".DSA") || name.endsWith(".EC"))) hasV1Sig = true;
+                else if (name.startsWith("lib/")) {
+                    String[] parts = name.split("/");
+                    if (parts.length >= 2) abis.add(parts[1]);
+                }
+            }
+            JSONArray abiArr = new JSONArray();
+            for (String abi : abis) abiArr.put(abi);
+            info.put("ok", true)
+                .put("entryCount", entryCount)
+                .put("dexCount", dexCount)
+                .put("hasNetworkSecurityConfig", hasNetworkSecConfig)
+                .put("hasV1JarSignature", hasV1Sig)
+                .put("abis", abiArr);
+        } catch (Exception e) {
+            try { info.put("ok", false).put("error", e.getClass().getSimpleName()); } catch (Exception ignored) {}
+        }
+        return info;
     }
 
     public static JSONObject audit(Context context, String packageName) {
@@ -342,6 +383,7 @@ public final class AppSecurityAuditor {
                 .put("targetSdk", targetSdk)
                 .put("minSdk", minSdk)
                 .put("apkSizeMb", NumberFormatHelper.round2(apkSizeBytes / (1024.0 * 1024.0)))
+                .put("apkStructure", inspectLocalApkZip(ai.sourceDir))
                 .put("installerPackage", installer == null ? "unknown/sideloaded" : installer)
                 .put("signing", signing)
                 .put("flags", new JSONObject()
