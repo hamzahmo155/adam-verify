@@ -1,6 +1,6 @@
 {
   "name": "adam-verify",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Local-first, zero-ADB Android QA automation, 24/7 synthetic app monitor, and OWASP MASVS client-side privacy & security auditor with cryptographic SHA-256 evidence.",
   "type": "module",
   "engines": {

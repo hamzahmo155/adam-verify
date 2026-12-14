@@ -375,13 +375,43 @@ export async function executeUiFlow(steps, options = {}) {
           redacted = sec.redacted;
         }
 
-        const payload = {
-          action: step.op,
-          target: buildTargetPayload(poll.state, poll.node),
-          ...(step.op === 'typeText' ? { text: textPayload } : {})
-        };
-        const res = await bridgePost('/input/element', payload);
-        const execStatus = res?.executionEvidence?.executionStatus || (res?.ok ? 'EXECUTION_ACKNOWLEDGED' : 'EXECUTION_REJECTED');
+        const maxStaleAttempts = 2;
+        let res = null;
+        let execStatus = 'EXECUTION_REJECTED';
+        let matchedNode = poll.node;
+        let retriedStale = false;
+
+        for (let attempt = 1; attempt <= maxStaleAttempts; attempt++) {
+          let activeState = poll.state;
+          let activeNode = poll.node;
+          if (attempt > 1) {
+            await sleep(Math.min(250, pollIntervalMs));
+            const repoll = await pollForNode(selector, Math.min(2000, timeoutMs));
+            if (!repoll.found) break;
+            activeState = repoll.state;
+            activeNode = repoll.node;
+            matchedNode = activeNode;
+            retriedStale = true;
+          }
+
+          const payload = {
+            action: step.op,
+            target: buildTargetPayload(activeState, activeNode),
+            ...(step.op === 'typeText' ? { text: textPayload } : {})
+          };
+          res = await bridgePost('/input/element', payload);
+          execStatus = res?.executionEvidence?.executionStatus || (res?.ok ? 'EXECUTION_ACKNOWLEDGED' : 'EXECUTION_REJECTED');
+
+          // Safe retry ONLY on pre-invocation rejection (STALE_TARGET / GROUNDING_EXPIRED),
+          // NEVER on EXECUTION_UNKNOWN or post-invocation failures.
+          const failCode = res?.executionEvidence?.failureCode || res?.error || '';
+          const preInvocationStale = !res?.ok &&
+            res?.executionEvidence?.operationInvoked !== true &&
+            execStatus !== 'EXECUTION_UNKNOWN' &&
+            (failCode === 'STALE_TARGET' || failCode === 'GROUNDING_EXPIRED');
+          if (!preInvocationStale) break;
+        }
+
         if (execStatus === 'EXECUTION_UNKNOWN') {
           stepReceipts.push({ index: i + 1, op: step.op, label, ok: false, verified: false, executionStatus: 'EXECUTION_UNKNOWN', actionAttemptId: res?.executionEvidence?.actionAttemptId || null, durationMs: Date.now() - stepStart });
           return buildFailure(stepReceipts, summaryLines, 'EXECUTION_UNKNOWN', 'unknown', `الخطوة ${i + 1} (${label}) انتهت بحالة غير مؤكدة EXECUTION_UNKNOWN`);
@@ -398,9 +428,10 @@ export async function executeUiFlow(steps, options = {}) {
           ok: true,
           verified: true,
           redacted,
+          retriedStale,
           executionStatus: execStatus,
           actionAttemptId: res?.executionEvidence?.actionAttemptId || null,
-          matchedText: redacted ? '***REDACTED***' : (poll.node.text || poll.node.resourceId),
+          matchedText: redacted ? '***REDACTED***' : (matchedNode.text || matchedNode.resourceId),
           durationMs: Date.now() - stepStart
         });
         summaryLines.push(`${i + 1}) ✅ ${label}${redacted ? ' (قيمة محمية ***REDACTED***)' : ''}`);

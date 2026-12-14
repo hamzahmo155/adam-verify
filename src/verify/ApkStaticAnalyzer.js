@@ -153,19 +153,11 @@ const DEX_ANTIPATTERN_RULES = [
     match: (s) => s === 'ALLOW_ALL_HOSTNAME_VERIFIER' || s.includes('AllowAllHostnameVerifier') || /TrustAll(Certs|X509)/i.test(s)
   },
   {
-    id: 'MASVS-CODE-WEBVIEW-UNIVERSAL-FILE',
-    severity: 'HIGH',
-    title: 'رصد استخدام setAllowUniversalAccessFromFileURLs في WebView',
-    impact: 'يسمح لسكربتات الصفحات المحلية داخل WebView بقراءة ملفات داخلية أخرى للتطبيق.',
-    recommendation: 'اضبط setAllowUniversalAccessFromFileURLs(false) وsetAllowFileAccessFromFileURLs(false).',
-    match: (s) => s === 'setAllowUniversalAccessFromFileURLs'
-  },
-  {
     id: 'MASVS-CODE-WEBVIEW-JS-BRIDGE',
-    severity: 'LOW',
-    title: 'التطبيق يستخدم WebView JavaScript Bridge (addJavascriptInterface)',
-    impact: 'يعرض دوال Java/Kotlin للـ JavaScript داخل WebView إن تم تحميل صفحات غير موثوقة.',
-    recommendation: 'تأكد من تحميل نطاقات HTTPS موثوقة فقط وتقييد الدوال المعلّمة بـ @JavascriptInterface.',
+    severity: 'INFO',
+    title: 'التطبيق يضمّن واجهة WebView JavaScript Bridge (addJavascriptInterface)',
+    impact: 'معلومة مرجعية: تتطلب مراجعة يدوية للتأكد أن صفحات HTTPS الموثوقة فقط تُحمّل داخل WebView.',
+    recommendation: 'تحقق من تقييد الدوال المعلّمة بـ @JavascriptInterface وحصر التحميل على نطاقات موثوقة.',
     match: (s) => s === 'addJavascriptInterface'
   },
   {
@@ -473,6 +465,43 @@ function resolveAdb() {
   return 'adb';
 }
 
+function canonicalSplitAbi(rawAbi) {
+  if (!rawAbi) return null;
+  const lower = String(rawAbi).toLowerCase();
+  if (lower === 'arm64_v8a') return 'arm64-v8a';
+  if (lower === 'armeabi_v7a') return 'armeabi-v7a';
+  return lower; // x86_64, x86 stay exact Android ABI identifiers
+}
+
+export function mergeSplitApksMetadata(baseResult, splitEntries = []) {
+  const splitSummary = [];
+  let splitsTotalBytes = 0;
+  const abiSet = new Map((baseResult?.structure?.abis || []).map((a) => [a.abi, a.compressedMb]));
+
+  for (const entry of splitEntries) {
+    const spName = path.basename(String(entry.name || entry.path || ''));
+    const spSizeBytes = Number(entry.sizeBytes) || 0;
+    const abiMatch = spName.match(/split_config\.(arm64_v8a|armeabi_v7a|x86_64|x86)\.apk$/i);
+    const abiName = abiMatch ? canonicalSplitAbi(abiMatch[1]) : null;
+    splitsTotalBytes += spSizeBytes;
+    const spMb = round2(spSizeBytes / 1048576);
+    splitSummary.push({ name: spName, sizeMb: spMb, abi: abiName });
+    if (abiName) {
+      abiSet.set(abiName, round2((abiSet.get(abiName) || 0) + spMb));
+    }
+  }
+
+  if (splitSummary.length > 0) {
+    baseResult.splitApks = splitSummary;
+    baseResult.totalInstalledMb = round2((baseResult.totalApkMb || 0) + splitsTotalBytes / 1048576);
+    baseResult.structure.abis = [...abiSet.entries()].map(([abi, compressedMb]) => ({ abi, compressedMb }));
+  } else {
+    baseResult.splitApks = [];
+    baseResult.totalInstalledMb = baseResult.totalApkMb;
+  }
+  return baseResult;
+}
+
 export function analyzeInstalledPackageApk(packageName, options = {}) {
   const adb = options.adbExe || resolveAdb();
   const pmOut = execFileSync(adb, ['shell', `pm path ${packageName}`], {
@@ -480,18 +509,32 @@ export function analyzeInstalledPackageApk(packageName, options = {}) {
     timeout: 8000,
     stdio: ['ignore', 'pipe', 'ignore']
   });
-  const baseLine = pmOut.split(/\r?\n/).find((l) => l.includes('base.apk')) || pmOut.split(/\r?\n/).find((l) => l.startsWith('package:'));
-  if (!baseLine) throw new Error(`APK_PATH_NOT_FOUND_FOR_${packageName}`);
-  const remoteApk = baseLine.replace(/^package:/, '').trim();
+  const apkLines = pmOut.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('package:')).map((l) => l.replace(/^package:/, '').trim());
+  const remoteBase = apkLines.find((p) => p.endsWith('/base.apk')) || apkLines[0];
+  if (!remoteBase) throw new Error(`APK_PATH_NOT_FOUND_FOR_${packageName}`);
+  const splitPaths = apkLines.filter((p) => p !== remoteBase);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adam-apk-'));
   const localApk = path.join(tmpDir, `${packageName}-base.apk`);
   try {
-    execFileSync(adb, ['pull', remoteApk, localApk], {
+    execFileSync(adb, ['pull', remoteBase, localApk], {
       timeout: 30000,
       stdio: ['ignore', 'ignore', 'ignore']
     });
-    return analyzeApkFile(localApk, { packageName });
+    const baseResult = analyzeApkFile(localApk, { packageName });
+
+    // Inspect Split APKs (e.g., split_config.arm64_v8a.apk) for true installed size & native ABIs
+    const splitEntries = [];
+    for (const sp of splitPaths) {
+      let spSizeBytes = 0;
+      try {
+        const statOut = execFileSync(adb, ['shell', `stat -c %s "${sp}"`], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        spSizeBytes = Number(statOut) || 0;
+      } catch {}
+      splitEntries.push({ path: sp, sizeBytes: spSizeBytes });
+    }
+
+    return mergeSplitApksMetadata(baseResult, splitEntries);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

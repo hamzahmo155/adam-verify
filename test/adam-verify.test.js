@@ -9,7 +9,7 @@ import AdamWatchService from '../src/verify/AdamWatchService.js';
 import { scanScreenNodesForPrivacy, summarizeRuntimePrivacy } from '../src/verify/RuntimePrivacyAuditor.js';
 import { computeReleaseDiff, renderOutreachDraft, renderDiffReportHtml, dispatchReleaseDiffAlerts } from '../src/verify/ReleaseDiffEngine.js';
 import { normalizeArabicDigits, parseMeminfo, parseGfxinfo, parsePackageDeepIntel, parseAppLogcat } from '../src/verify/DeepDeviceProfiler.js';
-import { analyzeApkBuffer, extractDexStrings } from '../src/verify/ApkStaticAnalyzer.js';
+import { analyzeApkBuffer, extractDexStrings, mergeSplitApksMetadata } from '../src/verify/ApkStaticAnalyzer.js';
 import { renderJUnitXml } from '../src/verify/JUnitReportGenerator.js';
 import { compareAuditRuns, renderQualityDiffHtml } from '../src/verify/RunQualityDiff.js';
 import { createStudioServer } from '../src/verify/StudioServer.js';
@@ -648,7 +648,7 @@ describe('ADAM Watch — 24/7 synthetic monitoring, uptime history, and deduplic
             packageName: 'com.example.shop',
             windowId: 5,
             nodes: appHealthy
-              ? [{ nodeId: '0.1', className: 'android.widget.TextView', text: 'Demo Shop App', contentDescription: '', resourceId: 'title', clickable: false, editable: false, visible: true }]
+              ? [{ nodeId: '0.1', className: 'android.widget.TextView', text: 'متجر المثال', contentDescription: '', resourceId: 'title', clickable: false, editable: false, visible: true }]
               : []
           })
         };
@@ -670,7 +670,7 @@ describe('ADAM Watch — 24/7 synthetic monitoring, uptime history, and deduplic
 
       const suite = {
         name: 'DemoShop Watch',
-        appUnderTest: 'Demo Shop App',
+        appUnderTest: 'متجر المثال',
         appPackage: 'com.example.shop',
         captureScreenshots: false,
         captureDeviceTelemetry: false,
@@ -916,6 +916,23 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
     assert.ok(res.secretHygieneHits[0].preview.includes('***REDACTED***'));
   });
 
+  it('merges Split APKs metadata for true totalInstalledMb and canonical native ABIs', () => {
+    const baseApk = buildStoredZip([{ name: 'classes.dex', content: Buffer.alloc(1024 * 1024) }]);
+    const baseRes = analyzeApkBuffer(baseApk, { packageName: 'com.demo.splits' });
+    const merged = mergeSplitApksMetadata(baseRes, [
+      { path: '/data/app/com.demo.splits/split_config.arm64_v8a.apk', sizeBytes: 12 * 1048576 },
+      { path: '/data/app/com.demo.splits/split_config.x86_64.apk', sizeBytes: 4 * 1048576 },
+      { path: '/data/app/com.demo.splits/split_config.ar.apk', sizeBytes: 2 * 1048576 }
+    ]);
+    assert.equal(merged.splitApks.length, 3);
+    assert.equal(merged.splitApks[0].abi, 'arm64-v8a');
+    assert.equal(merged.splitApks[1].abi, 'x86_64');
+    assert.equal(merged.splitApks[2].abi, null);
+    assert.ok(merged.totalInstalledMb > merged.totalApkMb + 17.5);
+    assert.ok(merged.structure.abis.some((a) => a.abi === 'arm64-v8a' && a.compressedMb === 12));
+    assert.ok(merged.structure.abis.some((a) => a.abi === 'x86_64' && a.compressedMb === 4));
+  });
+
   it('generates valid JUnit XML with pass/fail cases and sha256 property', () => {
     const xml = renderJUnitXml({
       suiteName: 'CI Suite',
@@ -1066,7 +1083,9 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
     const ids = audit.findings.map((f) => f.id);
     assert.ok(ids.includes('MASVS-CRYPTO-ECB'));
     assert.ok(ids.includes('MASVS-NETWORK-TLS-BYPASS'));
-    assert.ok(ids.includes('MASVS-CODE-WEBVIEW-UNIVERSAL-FILE'));
+    // v3.1 precision fix: bare DEX string presence of setAllowUniversalAccessFromFileURLs
+    // must NOT trigger a false-positive HIGH finding (common in hardened androidx.webkit builds).
+    assert.equal(ids.includes('MASVS-CODE-WEBVIEW-UNIVERSAL-FILE'), false);
     assert.ok(ids.includes('STATIC-GOOGLE-API-KEY'));
     assert.ok(ids.includes('STATIC-CLEARTEXT-HOSTS'));
     assert.ok(audit.dexAnalysis.detectedSdks.some((s) => s.name.includes('Jetpack Compose')));
@@ -1103,7 +1122,14 @@ function buildMinimalBinaryAxml(strings, elementSpecs) {
 
   const bodyChunks = [pool];
   for (const el of elementSpecs) {
-    if (el.end) {
+    if (el.cdata !== undefined) {
+      const cdataBuf = Buffer.alloc(28);
+      cdataBuf.writeUInt16LE(0x0104, 0); // RES_XML_CDATA_TYPE
+      cdataBuf.writeUInt16LE(16, 2);
+      cdataBuf.writeUInt32LE(28, 4);
+      cdataBuf.writeUInt32LE(strings.indexOf(el.cdata), 16);
+      bodyChunks.push(cdataBuf);
+    } else if (el.end) {
       const endBuf = Buffer.alloc(24);
       endBuf.writeUInt16LE(0x0103, 0);
       endBuf.writeUInt16LE(16, 2);
@@ -1185,6 +1211,151 @@ describe('ADAM Verify v3.0 — Binary AXML Decoder, Multi-Device Fleet, and iOS 
     assert.equal(res.hasNetworkSecurityConfig, true);
     assert.equal(res.networkSecurityConfigAudit.baseCleartextPermitted, true);
     assert.ok(res.findings.some((f) => f.id === 'NSC-USER-CA-TRUSTED-IN-PROD'));
+  });
+
+  it('decodes RES_XML_CDATA_TYPE (0x0104) to extract exact cleartext domains and pin hashes from Binary AXML', () => {
+    const axml = buildMinimalBinaryAxml(
+      [
+        'network-security-config',
+        'domain-config',
+        'cleartextTrafficPermitted',
+        'domain',
+        'legacy.demo.sa',
+        'pin-set',
+        'pin',
+        'AbCdEf1234567890=='
+      ],
+      [
+        { tag: 'network-security-config' },
+        { tag: 'domain-config', attrs: [{ name: 'cleartextTrafficPermitted', type: 'bool', value: true }] },
+        { tag: 'domain' },
+        { cdata: 'legacy.demo.sa' },
+        { tag: 'domain', end: true },
+        { tag: 'pin-set' },
+        { tag: 'pin' },
+        { cdata: 'AbCdEf1234567890==' },
+        { tag: 'pin', end: true },
+        { tag: 'pin-set', end: true },
+        { tag: 'domain-config', end: true },
+        { tag: 'network-security-config', end: true }
+      ]
+    );
+    const decoded = decodeBinaryAxml(axml);
+    assert.equal(decoded.ok, true);
+    assert.ok(decoded.xml.includes('legacy.demo.sa'));
+
+    const nsc = auditNetworkSecurityConfig(decoded);
+    assert.equal(nsc.domainCleartextCount, 1);
+    assert.deepEqual(nsc.cleartextDomains, ['legacy.demo.sa']);
+    assert.deepEqual(nsc.allConfiguredDomains, ['legacy.demo.sa']);
+    assert.equal(nsc.hasCertificatePinning, true);
+    assert.equal(nsc.pinnedHashCount, 1);
+    const domFinding = nsc.findings.find((f) => f.id === 'NSC-DOMAIN-CLEARTEXT');
+    assert.ok(domFinding);
+    assert.equal(domFinding.severity, 'MEDIUM');
+    assert.ok(domFinding.title.includes('legacy.demo.sa'));
+  });
+
+  it('retries once safely on pre-invocation STALE_TARGET but NEVER retries on EXECUTION_UNKNOWN', async () => {
+    let staleInputCalls = 0;
+    const staleFetch = async (url) => {
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.demo.app',
+            windowId: 7,
+            nodes: [
+              { nodeId: `0.${staleInputCalls + 1}`, className: 'android.widget.Button', text: 'Submit', contentDescription: '', resourceId: 'btn_submit', clickable: true, editable: false, visible: true }
+            ]
+          })
+        };
+      }
+      if (url.endsWith('/input/element')) {
+        staleInputCalls++;
+        if (staleInputCalls === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: false,
+              error: 'STALE_TARGET',
+              executionEvidence: {
+                executionStatus: 'EXECUTION_REJECTED',
+                operationInvoked: false,
+                failureCode: 'STALE_TARGET',
+                actionAttemptId: 'att-stale-1'
+              }
+            })
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            executionEvidence: { executionStatus: 'EXECUTION_ACKNOWLEDGED', operationInvoked: true, actionAttemptId: 'att-stale-2' }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    const runner1 = new AdamVerifyRunner({ bridgeUrl: 'http://127.0.0.1:8765', token: 'tok', fetchImpl: staleFetch });
+    const res1 = await runner1.runSuite({
+      name: 'Stale Retry Suite',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      runSecurityAudit: false,
+      cases: [{ id: 'stale-1', mode: 'ui-flow', steps: [{ op: 'tap', selector: { resourceId: 'btn_submit' } }], expect: { status: 'completed', verified: true } }]
+    }, { pollIntervalMs: 5, disableDeepProfile: true });
+    assert.equal(staleInputCalls, 2);
+    assert.equal(res1.report.summary.verdict, 'PASS_VERIFIED');
+    assert.equal(res1.report.cases[0].result.steps[0].retriedStale, true);
+
+    // Verify EXECUTION_UNKNOWN is NEVER retried even if failureCode says STALE_TARGET
+    let unkInputCalls = 0;
+    const unkFetch = async (url) => {
+      if (url.endsWith('/screen/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            packageName: 'com.demo.app',
+            windowId: 7,
+            nodes: [{ nodeId: '0.1', className: 'android.widget.Button', text: 'Pay', contentDescription: '', resourceId: 'btn_pay', clickable: true, editable: false, visible: true }]
+          })
+        };
+      }
+      if (url.endsWith('/input/element')) {
+        unkInputCalls++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            error: 'STALE_TARGET',
+            executionEvidence: { executionStatus: 'EXECUTION_UNKNOWN', operationInvoked: false, failureCode: 'STALE_TARGET', actionAttemptId: 'att-unk' }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ ok: false }) };
+    };
+
+    const runner2 = new AdamVerifyRunner({ bridgeUrl: 'http://127.0.0.1:8765', token: 'tok', fetchImpl: unkFetch });
+    const res2 = await runner2.runSuite({
+      name: 'No Retry On Unknown Suite',
+      captureScreenshots: false,
+      captureDeviceTelemetry: false,
+      runSecurityAudit: false,
+      cases: [{ id: 'unk-1', mode: 'ui-flow', steps: [{ op: 'tap', selector: { resourceId: 'btn_pay' } }], expect: { status: 'completed', verified: true } }]
+    }, { pollIntervalMs: 5, disableDeepProfile: true });
+    assert.equal(unkInputCalls, 1);
+    assert.equal(res2.report.summary.verdict, 'FAIL');
+    assert.equal(res2.report.summary.unknownExecutions, 1);
   });
 
   it('orchestrates parallel multi-device fleet execution and writes FLEET_REPORT.html', async () => {

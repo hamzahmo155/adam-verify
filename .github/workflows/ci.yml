@@ -8,6 +8,7 @@ on:
 
 jobs:
   test:
+    name: Node.js Unit Tests (${{ matrix.node-version }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -19,3 +20,24 @@ jobs:
           node-version: ${{ matrix.node-version }}
       - name: Run zero-dependency unit tests
         run: npm test
+
+  android-build:
+    name: Android Native Bridge APK Build & Self-Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build android-native debug APK
+        working-directory: android-native
+        run: gradle assembleDebug --no-daemon
+      - name: Self-audit compiled APK with ADAM ApkStaticAnalyzer
+        run: node scripts/adam-apk-audit.mjs --apk android-native/app/build/outputs/apk/debug/app-debug.apk --out /tmp/adam-self-audit

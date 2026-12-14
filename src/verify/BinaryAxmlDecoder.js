@@ -11,6 +11,7 @@ const RES_STRING_POOL_TYPE = 0x0001;
 const RES_XML_TYPE = 0x0003;
 const RES_XML_START_ELEMENT_TYPE = 0x0102;
 const RES_XML_END_ELEMENT_TYPE = 0x0103;
+const RES_XML_CDATA_TYPE = 0x0104;
 const UTF8_FLAG = 0x00000100;
 
 const TYPE_STRING = 0x03;
@@ -146,10 +147,24 @@ export function decodeBinaryAxml(buf) {
         aPos += attrSize;
       }
 
-      elements.push({ tag: tagName, depth, attrs });
+      const elObj = { tag: tagName, depth, attrs, text: '' };
+      elements.push(elObj);
       const indent = '  '.repeat(depth);
       xmlLines.push(`${indent}<${tagName}${attrPairs.length ? ' ' + attrPairs.join(' ') : ''}>`);
       depth++;
+    } else if (type === RES_XML_CDATA_TYPE && pos + 24 <= buf.length) {
+      const dataIdx = buf.readUInt32LE(pos + 16);
+      const textVal = (dataIdx < strings.length ? strings[dataIdx] : '').trim();
+      if (textVal) {
+        // Attach to most recently opened element
+        for (let idx = elements.length - 1; idx >= 0; idx--) {
+          if (elements[idx].depth === depth - 1) {
+            elements[idx].text = elements[idx].text ? `${elements[idx].text} ${textVal}` : textVal;
+            break;
+          }
+        }
+        xmlLines.push(`${'  '.repeat(depth)}${xmlEsc(textVal)}`);
+      }
     } else if (type === RES_XML_END_ELEMENT_TYPE && pos + 24 <= buf.length) {
       depth = Math.max(0, depth - 1);
       const nameIdx = buf.readUInt32LE(pos + 20);
@@ -178,18 +193,24 @@ export function auditNetworkSecurityConfig(decoded) {
 
   let baseCleartextPermitted = false;
   let domainCleartextCount = 0;
+  const cleartextDomains = [];
+  const allConfiguredDomains = [];
+  const pinnedHashes = [];
   let trustsUserCertsInProd = false;
   let trustsUserCertsInDebug = false;
   let hasCertificatePinning = false;
   let inBaseConfig = false;
   let inDebugOverrides = false;
+  let inCleartextDomainConfig = false;
 
   if (elements.length > 0) {
     let baseDepth = -1;
     let debugDepth = -1;
+    let domainCfgDepth = -1;
     for (const el of elements) {
       if (baseDepth !== -1 && el.depth <= baseDepth) { inBaseConfig = false; baseDepth = -1; }
       if (debugDepth !== -1 && el.depth <= debugDepth) { inDebugOverrides = false; debugDepth = -1; }
+      if (domainCfgDepth !== -1 && el.depth <= domainCfgDepth) { inCleartextDomainConfig = false; domainCfgDepth = -1; }
 
       if (el.tag === 'base-config') {
         inBaseConfig = true;
@@ -199,7 +220,14 @@ export function auditNetworkSecurityConfig(decoded) {
         inDebugOverrides = true;
         debugDepth = el.depth;
       } else if (el.tag === 'domain-config') {
-        if (el.attrs?.cleartextTrafficPermitted === 'true') domainCleartextCount++;
+        if (el.attrs?.cleartextTrafficPermitted === 'true') {
+          domainCleartextCount++;
+          inCleartextDomainConfig = true;
+          domainCfgDepth = el.depth;
+        }
+      } else if (el.tag === 'domain' && el.text) {
+        allConfiguredDomains.push(el.text);
+        if (inCleartextDomainConfig) cleartextDomains.push(el.text);
       } else if (el.tag === 'certificates') {
         if (el.attrs?.src === 'user') {
           if (inDebugOverrides) trustsUserCertsInDebug = true;
@@ -207,6 +235,7 @@ export function auditNetworkSecurityConfig(decoded) {
         }
       } else if (el.tag === 'pin-set' || el.tag === 'pin') {
         hasCertificatePinning = true;
+        if (el.tag === 'pin' && el.text) pinnedHashes.push(el.text);
       }
     }
   } else if (xml) {
@@ -217,6 +246,13 @@ export function auditNetworkSecurityConfig(decoded) {
     const withoutDebug = xml.replace(/<debug-overrides[\s\S]*?<\/debug-overrides>/gi, '');
     trustsUserCertsInDebug = /src\s*=\s*"user"/i.test(debugBlock);
     trustsUserCertsInProd = /src\s*=\s*"user"/i.test(withoutDebug);
+    const domBlockRe = /<domain-config[^>]*cleartextTrafficPermitted\s*=\s*"true"[^>]*>([\s\S]*?)<\/domain-config>/gi;
+    let m;
+    while ((m = domBlockRe.exec(xml)) !== null) {
+      const dmRe = /<domain[^>]*>([^<]+)<\/domain>/gi;
+      let dm;
+      while ((dm = dmRe.exec(m[1])) !== null) cleartextDomains.push(dm[1].trim());
+    }
   }
 
   const findings = [];
@@ -229,11 +265,12 @@ export function auditNetworkSecurityConfig(decoded) {
       recommendation: 'اضبط <base-config cleartextTrafficPermitted="false"> وقيّد أي استثناء ضروري بنطاق محدد فقط.'
     });
   } else if (domainCleartextCount > 0) {
+    const domListText = cleartextDomains.length ? `: ${cleartextDomains.join('، ')}` : '';
     findings.push({
       id: 'NSC-DOMAIN-CLEARTEXT',
-      severity: 'MEDIUM',
-      title: `ملف network_security_config يستثني ${domainCleartextCount} domain-config للاتصال غير المشفر (HTTP)`,
-      impact: 'تسمح الاستثناءات بمرور بيانات غير مشفرة لنطاقات محددة داخل التطبيق.',
+      severity: cleartextDomains.every((d) => /^(localhost|127\.0\.0\.1|10\.0\.2\.2)$/i.test(d)) && cleartextDomains.length > 0 ? 'LOW' : 'MEDIUM',
+      title: `ملف network_security_config يستثني ${domainCleartextCount} domain-config للاتصال غير المشفر (HTTP)${domListText}`,
+      impact: 'تسمح الاستثناءات بمرور بيانات غير مشفرة للنطاقات المحددة داخل التطبيق.',
       recommendation: 'راجع النطاقات المستثناة وحدّثها إلى HTTPS لإزالة استثناءات cleartext.'
     });
   }
@@ -250,9 +287,12 @@ export function auditNetworkSecurityConfig(decoded) {
   return {
     baseCleartextPermitted,
     domainCleartextCount,
+    cleartextDomains,
+    allConfiguredDomains,
     trustsUserCertsInProd,
     trustsUserCertsInDebug,
     hasCertificatePinning,
+    pinnedHashCount: pinnedHashes.length,
     decodedXmlPreview: xml.slice(0, 1500),
     findings
   };
