@@ -4,7 +4,7 @@
  *
  * Usage:
  *   node scripts/adam-watch.mjs suites/example-android-settings.json --cycles 1
- *   node scripts/adam-watch.mjs suites/example-android-settings.json --interval-min 30 --out reports/watch-live
+ *   node scripts/adam-watch.mjs suites/example-android-settings.json --interval-min 30 --out reports/watch
  *
  * Optional Alert Environment Variables:
  *   ADAM_ALERT_TELEGRAM_BOT_TOKEN  Telegram bot token

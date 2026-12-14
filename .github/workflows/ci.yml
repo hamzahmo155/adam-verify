@@ -22,7 +22,7 @@ jobs:
         run: npm test
 
   android-build:
-    name: Android Native Bridge APK Build & Self-Audit
+    name: Android Native Bridge Build, JUnit & Self-Audit
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,8 +36,47 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-      - name: Build android-native debug APK
+      - name: Run Java unit tests and build debug APK
         working-directory: android-native
-        run: gradle assembleDebug --no-daemon
+        run: gradle testDebugUnitTest assembleDebug --no-daemon
       - name: Self-audit compiled APK with ADAM ApkStaticAnalyzer
         run: node scripts/adam-apk-audit.mjs --apk android-native/app/build/outputs/apk/debug/app-debug.apk --out /tmp/adam-self-audit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adam-native-bridge-debug-apk
+          path: android-native/app/build/outputs/apk/debug/app-debug.apk
+
+  android-emulator:
+    name: Android Emulator Live Integration Test (API 30)
+    needs: android-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: adam-native-bridge-debug-apk
+          path: android-native/app/build/outputs/apk/debug
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Run live bridge & AccessibilityService integration suite on Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          target: default
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            adb install -r -g android-native/app/build/outputs/apk/debug/app-debug.apk
+            adb shell settings put secure enabled_accessibility_services com.adam.nativebridge/com.adam.nativebridge.AdamAccessibilityService
+            adb shell settings put secure accessibility_enabled 1
+            adb shell am start -n com.adam.nativebridge/.MainActivity
+            sleep 5
+            node scripts/ci-emulator-smoke.mjs

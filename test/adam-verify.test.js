@@ -13,7 +13,9 @@ import { analyzeApkBuffer, extractDexStrings, mergeSplitApksMetadata } from '../
 import { renderJUnitXml } from '../src/verify/JUnitReportGenerator.js';
 import { compareAuditRuns, renderQualityDiffHtml } from '../src/verify/RunQualityDiff.js';
 import { createStudioServer } from '../src/verify/StudioServer.js';
-import { decodeBinaryAxml, auditNetworkSecurityConfig } from '../src/verify/BinaryAxmlDecoder.js';
+import { decodeBinaryAxml, auditNetworkSecurityConfig, readArscGlobalStrings } from '../src/verify/BinaryAxmlDecoder.js';
+import { auditManifest } from '../src/verify/ManifestAuditor.js';
+import { analyzeDexBytecode, isLibraryClass } from '../src/verify/DexBytecodeAnalyzer.js';
 import { runFleetSuite } from '../src/verify/MultiDeviceOrchestrator.js';
 import { normalizeWdaTree } from '../src/verify/IosWdaAdapter.js';
 import { analyzeIpaBuffer } from '../src/verify/IpaStaticAnalyzer.js';
@@ -1093,7 +1095,7 @@ describe('ADAM Verify v2.0 — ApkStaticAnalyzer, JUnit XML, QualityDiff, and St
   });
 });
 
-function buildMinimalBinaryAxml(strings, elementSpecs) {
+function buildMinimalBinaryAxml(strings, elementSpecs, resourceMapIds = null) {
   // Build UTF-8 string pool (RES_STRING_POOL_TYPE = 0x0001, UTF8_FLAG = 0x0100)
   const offsets = [];
   const dataParts = [];
@@ -1121,6 +1123,14 @@ function buildMinimalBinaryAxml(strings, elementSpecs) {
   paddedStrData.copy(pool, stringsStart);
 
   const bodyChunks = [pool];
+  if (resourceMapIds) {
+    const rm = Buffer.alloc(8 + resourceMapIds.length * 4);
+    rm.writeUInt16LE(0x0180, 0);
+    rm.writeUInt16LE(8, 2);
+    rm.writeUInt32LE(rm.length, 4);
+    resourceMapIds.forEach((id, i) => rm.writeUInt32LE(id, 8 + i * 4));
+    bodyChunks.push(rm);
+  }
   for (const el of elementSpecs) {
     if (el.cdata !== undefined) {
       const cdataBuf = Buffer.alloc(28);
@@ -1479,5 +1489,333 @@ describe('ADAM Verify v3.0 — Binary AXML Decoder, Multi-Device Fleet, and iOS 
     assert.ok(ipaAudit.frameworks.includes('FirebaseCore.framework'));
     assert.ok(ipaAudit.findings.some((f) => f.id === 'IOS-MASVS-DEBUG-ENTITLEMENT'));
     assert.ok(ipaAudit.findings.some((f) => f.id === 'IOS-MASVS-ATS-ARBITRARY-LOADS'));
+  });
+});
+
+function buildArsc(strings) {
+  const offsets = [];
+  const parts = [];
+  let cursor = 0;
+  for (const s of strings) {
+    offsets.push(cursor);
+    const b = Buffer.from(s, 'utf8');
+    const entry = Buffer.concat([Buffer.from([s.length, b.length]), b, Buffer.from([0])]);
+    parts.push(entry);
+    cursor += entry.length;
+  }
+  const data = Buffer.concat(parts);
+  const padded = Buffer.concat([data, Buffer.alloc((4 - (data.length % 4)) % 4)]);
+  const stringsStart = 28 + strings.length * 4;
+  const pool = Buffer.alloc(stringsStart + padded.length);
+  pool.writeUInt16LE(0x0001, 0);
+  pool.writeUInt16LE(28, 2);
+  pool.writeUInt32LE(pool.length, 4);
+  pool.writeUInt32LE(strings.length, 8);
+  pool.writeUInt32LE(0x0100, 16);
+  pool.writeUInt32LE(stringsStart, 20);
+  offsets.forEach((o, i) => pool.writeUInt32LE(o, 28 + i * 4));
+  padded.copy(pool, stringsStart);
+  const table = Buffer.alloc(12);
+  table.writeUInt16LE(0x0002, 0);
+  table.writeUInt16LE(12, 2);
+  table.writeUInt32LE(12 + pool.length, 4);
+  return Buffer.concat([table, pool]);
+}
+
+describe('ADAM Verify v3.2 — ManifestAuditor and resources.arsc secret scan', () => {
+  const S = ['manifest', 'package', 'uses-sdk', 'targetSdkVersion', 'application', 'debuggable', 'allowBackup', 'provider', 'name', 'exported', 'permission', 'activity', 'intent-filter', 'action', 'category', 'com.demo.Notes', 'com.demo.Launcher', 'com.demo.Guarded', 'android.intent.action.MAIN', 'android.intent.category.LAUNCHER', 'androidx.core.content.FileProvider', 'grantUriPermissions', 'com.demo', '30', 'android.permission.DUMP', 'receiver', 'com.demo.Open'];
+
+  it('flags debuggable, allowBackup, exported provider/components, grantUriPermissions; exempts launcher, guarded and stock FileProvider', () => {
+    const axml = buildMinimalBinaryAxml(S, [
+      { tag: 'manifest', attrs: [{ name: 'package', type: 'string', value: 'com.demo' }] },
+      { tag: 'uses-sdk', attrs: [{ name: 'targetSdkVersion', type: 'string', value: '30' }] },
+      { tag: 'uses-sdk', end: true },
+      { tag: 'application', attrs: [{ name: 'debuggable', type: 'bool', value: true }, { name: 'allowBackup', type: 'bool', value: true }] },
+      { tag: 'provider', attrs: [{ name: 'name', type: 'string', value: 'com.demo.Notes' }, { name: 'exported', type: 'bool', value: true }] },
+      { tag: 'provider', end: true },
+      { tag: 'provider', attrs: [{ name: 'name', type: 'string', value: 'androidx.core.content.FileProvider' }, { name: 'exported', type: 'bool', value: false }, { name: 'grantUriPermissions', type: 'bool', value: true }] },
+      { tag: 'provider', end: true },
+      { tag: 'activity', attrs: [{ name: 'name', type: 'string', value: 'com.demo.Launcher' }, { name: 'exported', type: 'bool', value: true }] },
+      { tag: 'intent-filter' },
+      { tag: 'action', attrs: [{ name: 'name', type: 'string', value: 'android.intent.action.MAIN' }] },
+      { tag: 'action', end: true },
+      { tag: 'category', attrs: [{ name: 'name', type: 'string', value: 'android.intent.category.LAUNCHER' }] },
+      { tag: 'category', end: true },
+      { tag: 'intent-filter', end: true },
+      { tag: 'activity', end: true },
+      { tag: 'receiver', attrs: [{ name: 'name', type: 'string', value: 'com.demo.Guarded' }, { name: 'exported', type: 'bool', value: true }, { name: 'permission', type: 'string', value: 'android.permission.DUMP' }] },
+      { tag: 'receiver', end: true },
+      { tag: 'receiver', attrs: [{ name: 'name', type: 'string', value: 'com.demo.Open' }] },
+      { tag: 'intent-filter' },
+      { tag: 'action', attrs: [{ name: 'name', type: 'string', value: 'android.intent.action.MAIN' }] },
+      { tag: 'action', end: true },
+      { tag: 'intent-filter', end: true },
+      { tag: 'receiver', end: true },
+      { tag: 'application', end: true },
+      { tag: 'manifest', end: true }
+    ]);
+    const audit = auditManifest(decodeBinaryAxml(axml));
+    const ids = audit.findings.map((f) => f.id);
+    assert.equal(audit.targetSdk, 30);
+    assert.ok(ids.includes('MANIFEST-DEBUGGABLE'));
+    assert.ok(ids.includes('MANIFEST-ALLOW-BACKUP'));
+    assert.ok(ids.includes('MANIFEST-EXPORTED-PROVIDER'));
+    assert.equal(ids.includes('MANIFEST-GRANT-URI-PERMISSIONS'), false); // stock FileProvider exempt
+    const names = audit.exportedComponents.map((c) => c.name);
+    assert.deepEqual(names.sort(), ['com.demo.Notes', 'com.demo.Open']); // launcher + permission-guarded exempt
+    assert.equal(audit.exportedComponents.find((c) => c.name === 'com.demo.Open').implicit, true); // implicit export via intent-filter at targetSdk<=30
+  });
+
+  it('reads resources.arsc string pool and flags credentialed URLs without leaking the secret', () => {
+    const arsc = buildArsc(['plain value here ok', 'https://adm1n:passw0rd@dev.demo.test']);
+    const strings = readArscGlobalStrings(arsc);
+    assert.equal(strings.length, 2);
+    const apk = buildStoredZip([{ name: 'resources.arsc', content: arsc }]);
+    const res = analyzeApkBuffer(apk);
+    const hit = res.findings.find((f) => f.id === 'STATIC-CREDENTIALED-URL');
+    assert.ok(hit);
+    assert.equal(JSON.stringify(res).includes('passw0rd'), false);
+    assert.deepEqual(readArscGlobalStrings(Buffer.from('garbage-not-arsc-data-0000')), []);
+  });
+});
+describe('ADAM Verify v3.2 — obfuscated manifest attribute names (live-found bug)', () => {
+  it('resolves android: attributes via the resource-map chunk when pool names are stripped, so a permission-guarded provider is NOT flagged', () => {
+    // Pool names are meaningless placeholders (as seen in a real release APK); identity comes from the resource map only.
+    const S = ['p0', 'p1', 'p2', 'p3', 'p4', 'manifest', 'application', 'provider', 'com.demo.Guarded', 'com.demo.Open', 'android.permission.DUMP'];
+    const RES_MAP = [0x0101000f, 0x01010010, 0x01010003, 0x01010006, 0x01010270];
+    const axml = buildMinimalBinaryAxml(S, [
+      { tag: 'manifest' },
+      { tag: 'application', attrs: [{ name: 'p0', type: 'bool', value: true }] },
+      { tag: 'provider', attrs: [{ name: 'p2', type: 'string', value: 'com.demo.Guarded' }, { name: 'p1', type: 'bool', value: true }, { name: 'p3', type: 'string', value: 'android.permission.DUMP' }] },
+      { tag: 'provider', end: true },
+      { tag: 'provider', attrs: [{ name: 'p2', type: 'string', value: 'com.demo.Open' }, { name: 'p1', type: 'bool', value: true }] },
+      { tag: 'provider', end: true },
+      { tag: 'application', end: true },
+      { tag: 'manifest', end: true }
+    ], RES_MAP);
+    const decoded = decodeBinaryAxml(axml);
+    const audit = auditManifest(decoded);
+    assert.equal(audit.flags.debuggable, true);
+    assert.deepEqual(audit.exportedComponents.map((c) => c.name), ['com.demo.Open']);
+  });
+});
+function uleb(v) {
+  const out = [];
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return Buffer.from(out);
+}
+
+function buildMinimalBytecodeDex({ strings, types, protos, methods, classes }) {
+  // Layout: header(112) | string_ids | type_ids | proto_ids | method_ids | class_defs | data
+  const strIdsOff = 112;
+  const typeIdsOff = strIdsOff + strings.length * 4;
+  const protoIdsOff = typeIdsOff + types.length * 4;
+  const methodIdsOff = protoIdsOff + protos.length * 12;
+  const classDefsOff = methodIdsOff + methods.length * 8;
+  let cursor = classDefsOff + classes.length * 32;
+  const dataChunks = [];
+  const appendData = (b, align = 1) => {
+    const pad = (align - (cursor % align)) % align;
+    if (pad) { dataChunks.push(Buffer.alloc(pad)); cursor += pad; }
+    const off = cursor;
+    dataChunks.push(b);
+    cursor += b.length;
+    return off;
+  };
+
+  // String data
+  const strIdBuf = Buffer.alloc(strings.length * 4);
+  strings.forEach((s, i) => {
+    const b = Buffer.from(s, 'utf8');
+    const entry = Buffer.concat([uleb(s.length), b, Buffer.from([0])]);
+    strIdBuf.writeUInt32LE(appendData(entry), i * 4);
+  });
+
+  // Type IDs
+  const typeIdBuf = Buffer.alloc(types.length * 4);
+  types.forEach((sIdx, i) => typeIdBuf.writeUInt32LE(sIdx, i * 4));
+
+  // Proto IDs
+  const protoIdBuf = Buffer.alloc(protos.length * 12);
+  protos.forEach((p, i) => {
+    let paramsOff = 0;
+    if (p.params?.length) {
+      const tb = Buffer.alloc(4 + p.params.length * 2);
+      tb.writeUInt32LE(p.params.length, 0);
+      p.params.forEach((tIdx, k) => tb.writeUInt16LE(tIdx, 4 + k * 2));
+      paramsOff = appendData(tb, 4);
+    }
+    protoIdBuf.writeUInt32LE(p.shorty, i * 12);
+    protoIdBuf.writeUInt32LE(p.ret, i * 12 + 4);
+    protoIdBuf.writeUInt32LE(paramsOff, i * 12 + 8);
+  });
+
+  // Method IDs
+  const methodIdBuf = Buffer.alloc(methods.length * 8);
+  methods.forEach((m, i) => {
+    methodIdBuf.writeUInt16LE(m.cls, i * 8);
+    methodIdBuf.writeUInt16LE(m.proto, i * 8 + 2);
+    methodIdBuf.writeUInt32LE(m.name, i * 8 + 4);
+  });
+
+  // Class defs + class_data + code_items
+  const classDefBuf = Buffer.alloc(classes.length * 32);
+  classes.forEach((c, i) => {
+    const codeOffs = c.methods.map((cm) => {
+      const code = Buffer.alloc(16 + cm.insns.length * 2);
+      code.writeUInt16LE(cm.regs ?? 4, 0);
+      code.writeUInt16LE(cm.ins ?? 1, 2);
+      code.writeUInt16LE(cm.outs ?? 2, 4);
+      code.writeUInt32LE(cm.insns.length, 12);
+      cm.insns.forEach((u, k) => code.writeUInt16LE(u, 16 + k * 2));
+      return appendData(code, 4);
+    });
+    const cdParts = [uleb(0), uleb(0), uleb(c.methods.length), uleb(0)];
+    let prev = 0;
+    c.methods.forEach((cm, k) => {
+      cdParts.push(uleb(cm.methodIdx - prev), uleb(cm.access ?? 1), uleb(codeOffs[k]));
+      prev = cm.methodIdx;
+    });
+    const classDataOff = appendData(Buffer.concat(cdParts));
+    classDefBuf.writeUInt32LE(c.clsTypeIdx, i * 32);
+    classDefBuf.writeUInt32LE(1, i * 32 + 4);
+    classDefBuf.writeInt32LE(-1, i * 32 + 8);
+    classDefBuf.writeUInt32LE(classDataOff, i * 32 + 24);
+  });
+
+  const hdr = Buffer.alloc(112);
+  hdr.write('dex\n035\0', 0, 'ascii');
+  hdr.writeUInt32LE(cursor, 32);
+  hdr.writeUInt32LE(112, 36);
+  hdr.writeUInt32LE(0x12345678, 40);
+  hdr.writeUInt32LE(strings.length, 56); hdr.writeUInt32LE(strIdsOff, 60);
+  hdr.writeUInt32LE(types.length, 64); hdr.writeUInt32LE(typeIdsOff, 68);
+  hdr.writeUInt32LE(protos.length, 72); hdr.writeUInt32LE(protoIdsOff, 76);
+  hdr.writeUInt32LE(methods.length, 88); hdr.writeUInt32LE(methodIdsOff, 92);
+  hdr.writeUInt32LE(classes.length, 96); hdr.writeUInt32LE(classDefsOff, 100);
+  return Buffer.concat([hdr, strIdBuf, typeIdBuf, protoIdBuf, methodIdBuf, classDefBuf, ...dataChunks]);
+}
+
+describe('ADAM Verify v3.2 — DexBytecodeAnalyzer (argument values & app vs library attribution)', () => {
+  it('distinguishes setAllowFileAccessFromFileURLs(true) from (false) and suppresses library callers', () => {
+    const strings = [
+      'Lcom/demo/WebAct;',             // 0
+      'Landroidx/webkit/WebHelper;',   // 1
+      'Landroid/webkit/WebSettings;',  // 2
+      'V', 'Z', 'VZ',                  // 3, 4, 5
+      'setAllowFileAccessFromFileURLs',// 6
+      'setupTrue', 'setupFalse'        // 7, 8
+    ];
+    const types = [0, 1, 2, 3, 4]; // 0=WebAct, 1=WebHelper, 2=WebSettings, 3=V, 4=Z
+    const protos = [
+      { shorty: 3, ret: 3, params: [] },  // 0: ()V
+      { shorty: 5, ret: 3, params: [4] }  // 1: (Z)V
+    ];
+    const methods = [
+      { cls: 2, proto: 1, name: 6 }, // 0: WebSettings->setAllowFileAccessFromFileURLs(Z)V
+      { cls: 0, proto: 0, name: 7 }, // 1: com.demo.WebAct->setupTrue()V
+      { cls: 0, proto: 0, name: 8 }, // 2: com.demo.WebAct->setupFalse()V
+      { cls: 1, proto: 0, name: 7 }  // 3: androidx.webkit.WebHelper->setupTrue()V
+    ];
+    // const/4 v1, 1 (0x1112) ; invoke-virtual {v0, v1}, method@0 (0x206e, 0x0000, 0x0010) ; return-void (0x000e)
+    const callTrue = [0x1112, 0x206e, 0x0000, 0x0010, 0x000e];
+    // const/4 v1, 0 (0x0112) ; invoke-virtual {v0, v1}, method@0 ; return-void
+    const callFalse = [0x0112, 0x206e, 0x0000, 0x0010, 0x000e];
+
+    const dexAppTrue = buildMinimalBytecodeDex({
+      strings, types, protos, methods,
+      classes: [
+        { clsTypeIdx: 0, methods: [{ methodIdx: 1, insns: callTrue }, { methodIdx: 2, insns: callFalse }] },
+        { clsTypeIdx: 1, methods: [{ methodIdx: 3, insns: callTrue }] }
+      ]
+    });
+
+    const bc = analyzeDexBytecode(dexAppTrue, { appPackage: 'com.demo' });
+    assert.equal(bc.ok, true);
+    assert.equal(bc.stats.appClasses, 1);
+    assert.equal(bc.stats.libraryClasses, 1);
+    const appHits = bc.findings.filter((f) => f.origin === 'app');
+    const libHits = bc.findings.filter((f) => f.origin === 'library');
+    // Only setupTrue in com.demo.WebAct fires; setupFalse produces ZERO findings!
+    assert.equal(appHits.length, 1);
+    assert.equal(appHits[0].rule, 'WEBVIEW_FILE_ACCESS');
+    assert.equal(appHits[0].method, 'setupTrue');
+    assert.equal(libHits.length, 1);
+
+    // End-to-end inside ApkStaticAnalyzer: library-only true call produces ZERO app findings
+    const dexLibOnly = buildMinimalBytecodeDex({
+      strings, types, protos, methods,
+      classes: [
+        { clsTypeIdx: 0, methods: [{ methodIdx: 2, insns: callFalse }] },
+        { clsTypeIdx: 1, methods: [{ methodIdx: 3, insns: callTrue }] }
+      ]
+    });
+    const apk = buildStoredZip([{ name: 'classes.dex', content: dexLibOnly }]);
+    const audit = analyzeApkBuffer(apk, { packageName: 'com.demo' });
+    assert.equal(audit.findings.some((f) => f.id === 'MASVS-CODE-WEBVIEW-FILE-ACCESS'), false);
+    assert.equal(audit.dexAnalysis.bytecodeAnalysis.libraryFindingsSuppressed, 1);
+  });
+
+  it('tracks const-string into Cipher.getInstance (ECB vs GCM) and SecretKeySpec constant keys', () => {
+    const strings = [
+      'Lcom/demo/Crypto;',            // 0
+      'Ljavax/crypto/Cipher;',        // 1
+      'Ljavax/crypto/spec/SecretKeySpec;', // 2
+      'Ljava/lang/String;',           // 3
+      '[B', 'V', 'L',                 // 4, 5, 6
+      'getInstance', 'getBytes', '<init>', 'badCrypto', 'goodCrypto', // 7..11
+      'AES/ECB/PKCS5Padding', 'AES/GCM/NoPadding', 'HardcodedKey1234', 'AES' // 12..15
+    ];
+    const types = [0, 1, 2, 3, 4, 5]; // 0=Crypto, 1=Cipher, 2=SecretKeySpec, 3=String, 4=[B, 5=V
+    const protos = [
+      { shorty: 5, ret: 5, params: [] },     // 0: ()V
+      { shorty: 6, ret: 1, params: [3] },    // 1: (String)Cipher
+      { shorty: 6, ret: 4, params: [] },     // 2: ()[B
+      { shorty: 5, ret: 5, params: [4, 3] }  // 3: ([B, String)V
+    ];
+    const methods = [
+      { cls: 1, proto: 1, name: 7 },  // 0: Cipher->getInstance(String)Cipher
+      { cls: 3, proto: 2, name: 8 },  // 1: String->getBytes()[B
+      { cls: 2, proto: 3, name: 9 },  // 2: SecretKeySpec-><init>([B,String)V
+      { cls: 0, proto: 0, name: 10 }, // 3: com.demo.Crypto->badCrypto()V
+      { cls: 0, proto: 0, name: 11 }  // 4: com.demo.Crypto->goodCrypto()V
+    ];
+    // badCrypto:
+    //   const-string v0, str@12 ("AES/ECB/PKCS5Padding") -> 0x001a, 12
+    //   invoke-static {v0}, method@0 (Cipher.getInstance) -> 0x1071, 0, 0x0000
+    //   const-string v1, str@14 ("HardcodedKey1234") -> 0x011a, 14
+    //   invoke-virtual {v1}, method@1 (String.getBytes) -> 0x106e, 1, 0x0001
+    //   move-result-object v1 -> 0x010c
+    //   const-string v2, str@15 ("AES") -> 0x021a, 15
+    //   invoke-direct {v0, v1, v2}, method@2 (SecretKeySpec.<init>) -> 0x3070, 2, 0x0210
+    //   return-void -> 0x000e
+    const badInsns = [
+      0x001a, 12,
+      0x1071, 0, 0x0000,
+      0x011a, 14,
+      0x106e, 1, 0x0001,
+      0x010c,
+      0x021a, 15,
+      0x3070, 2, 0x0210,
+      0x000e
+    ];
+    // goodCrypto: Cipher.getInstance("AES/GCM/NoPadding") -> ZERO findings
+    const goodInsns = [0x001a, 13, 0x1071, 0, 0x0000, 0x000e];
+
+    const dex = buildMinimalBytecodeDex({
+      strings, types, protos, methods,
+      classes: [{ clsTypeIdx: 0, methods: [{ methodIdx: 3, insns: badInsns }, { methodIdx: 4, insns: goodInsns }] }]
+    });
+    const bc = analyzeDexBytecode(dex, { appPackage: 'com.demo' });
+    assert.equal(bc.ok, true);
+    assert.equal(bc.findings.filter((f) => f.method === 'goodCrypto').length, 0);
+    const badRules = bc.findings.filter((f) => f.method === 'badCrypto').map((f) => f.rule).sort();
+    assert.deepEqual(badRules, ['ECB_CRYPTO', 'HARDCODED_CRYPTO_KEY']);
+    assert.equal(isLibraryClass('Lj$/time/Duration;', 'com.demo'), true);
   });
 });

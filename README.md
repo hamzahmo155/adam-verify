@@ -42,9 +42,29 @@ Using `npm run benchmark -- --preset ai-apps`, we ran a **100% read-only local `
    - Runs your critical app flows periodically (`--interval-min 30`) on a dedicated Android phone.
    - Tracks rolling uptime (`HISTORY.json`), archives failed runs under `incidents/`, and dispatches **deduplicated failure & recovery alerts** via **Telegram Bot API** and/or **Generic Webhook** (Slack, Discord, n8n, WhatsApp gateway).
 
-3. **Client-Side OWASP MASVS Security & Runtime Privacy Auditor:**
+3. **Client-Side OWASP MASVS Static Bytecode & Runtime Privacy Auditor:**
+   - **Pure-JS Dalvik Bytecode + Binary AXML + `resources.arsc` Analyzer (`ApkStaticAnalyzer` + `DexBytecodeAnalyzer` + `ManifestAuditor`):** Decodes DEX `class_defs` / `code_items` / `static_values` to verify argument values (e.g. `setAllowFileAccessFromFileURLs(true)` vs `(false)`, `Cipher.getInstance("AES/ECB/...")`, constant keys into `SecretKeySpec` directly or via 1-hop class helpers, `onReceivedSslError -> proceed()`, `Runtime.exec(String)`), separates app callers from bundled libraries, decodes Binary AXML `AndroidManifest.xml` (including obfuscated manifests via `RES_XML_RESOURCE_MAP_TYPE 0x0180`) and `network_security_config.xml` (`CDATA` domains & pin hashes), and inspects Split APKs.
    - **Local Manifest & Signing Audit (`GET /app/security-audit`):** Checks `debuggable`, `usesCleartextTraffic`, `allowBackup`, `targetSdk`, signing certificate SHA-256 & debug-cert detection, dangerous permissions (requested vs. granted), APK size, installer source, and exact **first-party vs. third-party SDK** unprotected exported components.
    - **Live Runtime Privacy Scan:** During UI execution, scans visited screens for password/PIN/OTP fields missing `isPassword=true`, observes `FLAG_SECURE` screenshot protection, and detects unexpected shared clipboard writes (by hash only—never logging clipboard contents).
+
+---
+
+## 📊 Measured Static Analyzer Accuracy & Documented Limitations
+
+To avoid unverified claims, we benchmarked `ApkStaticAnalyzer` + `DexBytecodeAnalyzer` against open-source intentionally vulnerable apps (with source-derived ground truth written *before* running the analyzer) and 10 clean open-source F-Droid release APKs:
+
+| Benchmark Set | Scope | Precision | Recall | Notes |
+|---|---|---:|---:|---|
+| **Baseline v3.1.0** (DEX string-pool only) | OVAA 1.0.0 + InsecureBankv2 | `25.0%` | `6.7%` | Missed manifest & bytecode issues; 3 library FPs from AdMob |
+| **Held-Out v3.2.0** (Frozen rules, Dalvik bytecode + Manifest) | InsecureShop v1.0 + AndroGoat v2.0.1 | **`100.0%`** (`12 TP / 0 FP`) | **`100.0%`** (`12 TP / 0 FN`) | Unseen bytecode before rule freeze; 14/14 true negatives |
+| **Extended Unseen Vulnerable APKs** (Frozen rules) | AllSafe, OWASP MSTG Hacking Playground, InjuredAndroid, Vuldroid | — | — | Pinpointed exact challenge classes/methods (e.g., `AllSafe/WeakCryptography->encrypt`, `SQLInjection`, `ObjectSerialization`, `VulnerableWebView`, `NSC: infosecadventures.io`; `OMTG_CODING_003/004`, `OMTG_DATAST_001/002`, `OMTG_ENV_005`; `InjuredAndroid/RCEActivity`) |
+| **10 Clean F-Droid Open-Source Apps** (FP Stress Test) | Aegis, KeePassDX, Droid-ify, Feeder, AntennaPod, Material Files, Fossify Notes/Clock/Calendar/Contacts | — | — | **`0` CRITICAL**, **`4` HIGH** (all 4 verified real code/manifest features across Feeder & Fossify Contacts; **`8/10` apps had `0` CRITICAL/HIGH**; `500+` library hits suppressed). Remaining MEDIUM noise: XML/microformat URLs (`microformats.org`) and R8-obfuscated third-party libraries. |
+
+### Honest Limitations & Feature Maturity
+- **Static Bytecode Scope:** `DexBytecodeAnalyzer` performs intra-procedural constant/taint tracking plus DEX-wide constant fields (`static_values`, `<clinit>`, `<init>`) and 1-hop crypto key helper summaries. Register state resets conservatively at branch targets; catch handlers, array elements, and multi-hop inter-procedural flows are not modeled. In heavily R8-obfuscated release APKs, third-party libraries renamed into short top-level packages cannot always be distinguished from first-party code.
+- **iOS (`IosWdaAdapter` / `IpaStaticAnalyzer`) — ⚠️ Experimental:** Covered by unit tests with mocked WebDriverAgent responses and synthetic `.ipa` archives; **not yet verified on a physical macOS/iOS host**.
+- **Multi-Device Fleet (`MultiDeviceOrchestrator`) — ⚠️ Experimental:** Parallel orchestration and `FLEET_REPORT.html` generation are covered by unit tests; single-device live execution has been verified on Xiaomi Android 14 and Android Emulator CI (API 30).
+- **Testing & CI:** `30` zero-dependency Node.js unit tests (Node 20 & 22) + `6` Android Java JUnit 4 tests (`TargetNodeValidatorTest`) + live Android Emulator API 30 integration test (`scripts/ci-emulator-smoke.mjs`) running in GitHub Actions on every push.
 
 4. **Standalone Tamper-Evident Reports (`REPORT.html` + `EVIDENCE.json` + `EVIDENCE.sha256`):**
    - Generates a single self-contained HTML audit report with embedded before/after JPEG screenshots (each SHA-256 hashed), RAM/battery telemetry, security scorecards, and cryptographic integrity proof.
@@ -125,7 +145,7 @@ npm run studio
 # Start 24/7 Synthetic App Monitoring (every 30 minutes)
 npm run watch -- suites/example-android-settings.json --interval-min 30 --out reports/watch-live
 
-# Run unit tests (12/12, zero external dependencies)
+# Run unit tests (30 Node.js tests, zero external dependencies)
 npm test
 ```
 

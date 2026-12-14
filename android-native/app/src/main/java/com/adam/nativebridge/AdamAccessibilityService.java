@@ -62,55 +62,133 @@ public class AdamAccessibilityService extends AccessibilityService {
         for (int i=0;i<n.getChildCount();i++) collect(n.getChild(i), arr, depth+1, nodeId+"."+i);
     }
 
-    /** A snapshot-local reference plus fingerprint prevents clicking a replacement node. */
-    public JSONObject elementAction(JSONObject data) throws Exception {
-        ActionExecutionEvidence evidence=new ActionExecutionEvidence(data,data.optString("action"));
-        try {
-        if(data.has("validUntil")&&System.currentTimeMillis()>data.getLong("validUntil"))return evidence.rejected("GROUNDING_EXPIRED");
-        AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return evidence.rejected("OBSERVATION_UNAVAILABLE");
-        JSONObject target = data.getJSONObject("target");
-        if (root.getWindowId() != target.getInt("windowId") || !String.valueOf(root.getPackageName()).equals(target.getString("packageName")))
-            return evidence.rejected("STALE_TARGET");
-        AccessibilityNodeInfo node = root;
-        String[] path = target.getString("nodeId").split("\\.");
-        if (path.length > 41 || !path[0].equals("0")) return evidence.rejected("INVALID_TARGET");
-        for (int i=1; i<path.length && node!=null; i++) node=node.getChild(Integer.parseInt(path[i]));
-        if (node==null || !node.refresh() || !node.isVisibleToUser() || !node.isEnabled() || node.isPassword()) return evidence.rejected("TARGET_UNAVAILABLE");
-        String text=node.getText()==null?"":node.getText().toString();
-        String id=node.getViewIdResourceName()==null?"":node.getViewIdResourceName();
-        String desc=node.getContentDescription()==null?"":node.getContentDescription().toString();
-        if (!text.equals(target.getString("text")) || !id.equals(target.getString("resourceId")) || !desc.equals(target.getString("description")) || !String.valueOf(node.getClassName()).equals(target.getString("className")))
-            return evidence.rejected("STALE_TARGET");
-        if(data.has("selector")){
-            int[] visited={0,0};int count=countSelector(root,data.getJSONObject("selector"),visited,0,"0");
-            if(visited[0]>=400||visited[1]!=0||count!=1)return evidence.rejected(count>1?"AMBIGUOUS_TARGET":"TARGET_NOT_FOUND");
-            if(!node.refresh()||!selectorMatches(node,data.getJSONObject("selector"),target.getString("nodeId")))return evidence.rejected("STALE_TARGET");
-            if(node.isPassword()||!node.isEnabled()||!node.isVisibleToUser()||!String.valueOf(node.getClassName()).equals(target.getString("className"))||!(node.getViewIdResourceName()==null?"":node.getViewIdResourceName()).equals(target.getString("resourceId"))||!(node.getText()==null?"":node.getText().toString()).equals(target.getString("text"))||!(node.getContentDescription()==null?"":node.getContentDescription().toString()).equals(target.getString("description")))return evidence.rejected("STALE_TARGET");
-        }
-        String action=data.getString("action"); boolean accepted=false;
-        if(target.has("focused")&&node.isFocused()!=target.getBoolean("focused")||target.has("editable")&&node.isEditable()!=target.getBoolean("editable")||target.has("clickable")&&node.isClickable()!=target.getBoolean("clickable")||target.has("scrollable")&&node.isScrollable()!=target.getBoolean("scrollable"))return evidence.rejected("STALE_TARGET");
-        if(!(action.equals("tap")&&node.isClickable()||action.equals("typeText")&&node.isEditable()||action.equals("swipe")&&node.isScrollable()))return evidence.rejected("TARGET_NOT_ACTIONABLE");
-        evidence.validation="VALID";
-        if(data.has("validUntil")&&System.currentTimeMillis()>data.getLong("validUntil"))return evidence.rejected("GROUNDING_EXPIRED");
-        if (action.equals("tap")) {evidence.invoked=true;accepted=node.performAction(AccessibilityNodeInfo.ACTION_CLICK);}
-        if (action.equals("typeText")) { Bundle b=new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,data.getString("text"));evidence.invoked=true;accepted=node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,b); }
-        if (action.equals("swipe")) {evidence.invoked=true;accepted=node.performAction(data.optString("direction","forward").equals("backward")?AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);}
-        return evidence.operation(accepted);
-        }catch(Exception e){return evidence.invoked?evidence.unknown("NATIVE_OPERATION_EXCEPTION"):evidence.rejected("NATIVE_VALIDATION_EXCEPTION");}
+    private static TargetNodeValidator.NodeSnapshot snapshotOf(AccessibilityNodeInfo n, String nodeId) {
+        if (n == null) return null;
+        return new TargetNodeValidator.NodeSnapshot(
+            nodeId,
+            String.valueOf(n.getClassName()),
+            TargetNodeValidator.nonNull(n.getText()),
+            TargetNodeValidator.nonNull(n.getViewIdResourceName()),
+            TargetNodeValidator.nonNull(n.getContentDescription()),
+            n.isVisibleToUser(),
+            n.isEnabled(),
+            n.isPassword(),
+            n.isClickable(),
+            n.isEditable(),
+            n.isFocused(),
+            n.isScrollable()
+        );
     }
 
-    private int countSelector(AccessibilityNodeInfo n,JSONObject selector,int[] visited,int depth,String nodePath)throws Exception{
-        if(n==null)return 0;if(depth>40||visited[0]>=400){visited[1]=1;return 0;}visited[0]++;int count=selectorMatches(n,selector,nodePath)?1:0;
-        for(int i=0;i<n.getChildCount();i++)count+=countSelector(n.getChild(i),selector,visited,depth+1,nodePath+"."+i);return count;
+    private static TargetNodeValidator.TargetSpec targetSpecOf(JSONObject target) throws Exception {
+        return new TargetNodeValidator.TargetSpec(
+            target.getString("packageName"),
+            target.getInt("windowId"),
+            target.getString("nodeId"),
+            target.getString("className"),
+            target.getString("text"),
+            target.getString("resourceId"),
+            target.getString("description"),
+            target.has("focused") ? target.getBoolean("focused") : null,
+            target.has("editable") ? target.getBoolean("editable") : null,
+            target.has("clickable") ? target.getBoolean("clickable") : null,
+            target.has("scrollable") ? target.getBoolean("scrollable") : null
+        );
     }
-    private boolean selectorMatches(AccessibilityNodeInfo n,JSONObject selector,String nodePath)throws Exception{
-        if(!n.isVisibleToUser()||!n.isEnabled()||n.isPassword())return false;
-        java.util.Iterator<String> keys=selector.keys();while(keys.hasNext()){
-            String k=keys.next();Object value;
-            switch(k){case "id":value=nodePath;break;case "resourceId":value=n.getViewIdResourceName()==null?"":n.getViewIdResourceName();break;case "className":value=String.valueOf(n.getClassName());break;case "text":value=n.getText()==null?"":n.getText().toString();break;case "description":value=n.getContentDescription()==null?"":n.getContentDescription().toString();break;case "editable":value=n.isEditable();break;case "focused":value=n.isFocused();break;case "scrollable":value=n.isScrollable();break;default:return false;}
-            if(!value.equals(selector.get(k)))return false;
-        }return selector.length()>0;
+
+    private static java.util.Map<String, Object> selectorMapOf(JSONObject selector) throws Exception {
+        java.util.Map<String, Object> map = new java.util.HashMap<>();
+        java.util.Iterator<String> keys = selector.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            map.put(k, selector.get(k));
+        }
+        return map;
+    }
+
+    /** A snapshot-local reference plus fingerprint prevents clicking a replacement node. */
+    public JSONObject elementAction(JSONObject data) throws Exception {
+        ActionExecutionEvidence evidence = new ActionExecutionEvidence(data, data.optString("action"));
+        try {
+            Long validUntil = data.has("validUntil") ? data.getLong("validUntil") : null;
+            if (TargetNodeValidator.isGroundingExpired(validUntil, System.currentTimeMillis())) {
+                return evidence.rejected("GROUNDING_EXPIRED");
+            }
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return evidence.rejected("OBSERVATION_UNAVAILABLE");
+
+            TargetNodeValidator.TargetSpec spec = targetSpecOf(data.getJSONObject("target"));
+            if (!TargetNodeValidator.isWindowGrounded(root.getWindowId(), String.valueOf(root.getPackageName()), spec)) {
+                return evidence.rejected("STALE_TARGET");
+            }
+
+            int[] childPath = TargetNodeValidator.parseNodePath(spec.nodeId);
+            if (childPath == null) return evidence.rejected("INVALID_TARGET");
+            AccessibilityNodeInfo node = root;
+            for (int childIdx : childPath) {
+                if (node == null) break;
+                node = node.getChild(childIdx);
+            }
+            if (node == null || !node.refresh()) return evidence.rejected("TARGET_UNAVAILABLE");
+
+            TargetNodeValidator.NodeSnapshot snap = snapshotOf(node, spec.nodeId);
+            if (!TargetNodeValidator.isNodeAvailable(snap)) return evidence.rejected("TARGET_UNAVAILABLE");
+            if (!TargetNodeValidator.matchesFingerprint(snap, spec)) return evidence.rejected("STALE_TARGET");
+
+            if (data.has("selector")) {
+                java.util.Map<String, Object> selectorMap = selectorMapOf(data.getJSONObject("selector"));
+                int[] visited = {0, 0};
+                int count = countSelector(root, selectorMap, visited, 0, "0");
+                if (visited[0] >= 400 || visited[1] != 0 || count != 1) {
+                    return evidence.rejected(count > 1 ? "AMBIGUOUS_TARGET" : "TARGET_NOT_FOUND");
+                }
+                if (!node.refresh()) return evidence.rejected("STALE_TARGET");
+                snap = snapshotOf(node, spec.nodeId);
+                if (!TargetNodeValidator.selectorMatches(snap, selectorMap)) return evidence.rejected("STALE_TARGET");
+                String postErr = TargetNodeValidator.validatePostRefreshFingerprint(snap, spec);
+                if (postErr != null) return evidence.rejected(postErr);
+            }
+
+            String action = data.getString("action");
+            String preErr = TargetNodeValidator.validateFlagsAndActionability(snap, spec, action);
+            if (preErr != null) return evidence.rejected(preErr);
+
+            evidence.validation = "VALID";
+            if (TargetNodeValidator.isGroundingExpired(validUntil, System.currentTimeMillis())) {
+                return evidence.rejected("GROUNDING_EXPIRED");
+            }
+
+            boolean accepted = false;
+            if ("tap".equals(action)) {
+                evidence.invoked = true;
+                accepted = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            } else if ("typeText".equals(action)) {
+                Bundle b = new Bundle();
+                b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, data.getString("text"));
+                evidence.invoked = true;
+                accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+            } else if ("swipe".equals(action)) {
+                evidence.invoked = true;
+                int dir = "backward".equals(data.optString("direction", "forward"))
+                    ? AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                    : AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                accepted = node.performAction(dir);
+            }
+            return evidence.operation(accepted);
+        } catch (Exception e) {
+            return evidence.invoked ? evidence.unknown("NATIVE_OPERATION_EXCEPTION") : evidence.rejected("NATIVE_VALIDATION_EXCEPTION");
+        }
+    }
+
+    private int countSelector(AccessibilityNodeInfo n, java.util.Map<String, Object> selector, int[] visited, int depth, String nodePath) {
+        if (n == null) return 0;
+        if (depth > 40 || visited[0] >= 400) { visited[1] = 1; return 0; }
+        visited[0]++;
+        int count = TargetNodeValidator.selectorMatches(snapshotOf(n, nodePath), selector) ? 1 : 0;
+        for (int i = 0; i < n.getChildCount(); i++) {
+            count += countSelector(n.getChild(i), selector, visited, depth + 1, nodePath + "." + i);
+        }
+        return count;
     }
 
     public boolean click(int x, int y) {

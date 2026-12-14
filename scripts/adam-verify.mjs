@@ -14,7 +14,7 @@ import path from 'node:path';
 import AdamVerifyRunner from '../src/verify/AdamVerifyRunner.js';
 
 const args = process.argv.slice(2);
-let suitePath = 'suites/example-android-settings.json';
+let suitePath = 'suites/demo-qa-suite.json';
 let outDir = path.join('reports', `verify-${Date.now()}`);
 let gatewayUrl = process.env.ADAM_V4_URL || 'http://127.0.0.1:3100';
 let bridgeUrl = process.env.ANDROID_BRIDGE_URL || 'http://127.0.0.1:8765';

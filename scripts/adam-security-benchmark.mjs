@@ -30,10 +30,11 @@ const PRESETS = {
     'com.minimax.ai'
   ],
   'shopping': [
-    'com.amazon.mShop.android.shopping',
-    'com.ebay.mobile',
     'com.einnovation.temu',
-    'com.booking'
+    'trendyol.com',
+    'com.zzkko',
+    'com.booking',
+    'com.opensooq.OpenSooq'
   ]
 };
 

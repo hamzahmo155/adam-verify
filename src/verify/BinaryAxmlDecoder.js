@@ -12,6 +12,27 @@ const RES_XML_TYPE = 0x0003;
 const RES_XML_START_ELEMENT_TYPE = 0x0102;
 const RES_XML_END_ELEMENT_TYPE = 0x0103;
 const RES_XML_CDATA_TYPE = 0x0104;
+const RES_XML_RESOURCE_MAP_TYPE = 0x0180;
+
+// Authoritative android: framework attribute resource IDs (android.R.attr). Release builds may strip or
+// obfuscate attribute names in the string pool; the resource map chunk is then the only reliable identity.
+const ANDROID_ATTR_NAMES = {
+  0x01010003: 'name',
+  0x01010006: 'permission',
+  0x01010007: 'readPermission',
+  0x01010008: 'writePermission',
+  0x0101000e: 'enabled',
+  0x0101000f: 'debuggable',
+  0x01010010: 'exported',
+  0x01010018: 'authorities',
+  0x0101001b: 'grantUriPermissions',
+  0x0101020c: 'minSdkVersion',
+  0x0101021b: 'versionCode',
+  0x0101021c: 'versionName',
+  0x01010270: 'targetSdkVersion',
+  0x01010280: 'allowBackup',
+  0x010104ec: 'usesCleartextTraffic'
+};
 const UTF8_FLAG = 0x00000100;
 
 const TYPE_STRING = 0x03;
@@ -65,6 +86,24 @@ function readStringPool(buf, chunkStart, chunkSize) {
   return strings;
 }
 
+/**
+ * Reads the global string pool of a compiled resources.arsc (RES_TABLE_TYPE 0x0002).
+ * Used to scan compiled values/strings.xml for hardcoded secrets. Returns [] on malformed input.
+ */
+export function readArscGlobalStrings(buf) {
+  try {
+    if (!Buffer.isBuffer(buf) || buf.length < 24 || buf.readUInt16LE(0) !== 0x0002) return [];
+    const tableHeader = buf.readUInt16LE(2);
+    const poolStart = tableHeader;
+    if (buf.readUInt16LE(poolStart) !== RES_STRING_POOL_TYPE) return [];
+    const poolSize = buf.readUInt32LE(poolStart + 4);
+    if (poolSize < 28 || poolStart + poolSize > buf.length) return [];
+    return readStringPool(buf, poolStart, poolSize);
+  } catch {
+    return [];
+  }
+}
+
 function xmlEsc(s) {
   return String(s ?? '')
     .replace(/&/g, '&amp;')
@@ -95,6 +134,7 @@ export function decodeBinaryAxml(buf) {
 
   let pos = buf.readUInt16LE(2); // root header size (usually 8)
   let strings = [];
+  let resourceMap = [];
   const elements = [];
   const xmlLines = [];
   let depth = 0;
@@ -107,6 +147,9 @@ export function decodeBinaryAxml(buf) {
 
     if (type === RES_STRING_POOL_TYPE) {
       strings = readStringPool(buf, pos, chunkSize);
+    } else if (type === RES_XML_RESOURCE_MAP_TYPE) {
+      resourceMap = [];
+      for (let o = pos + headerSize; o + 4 <= pos + chunkSize; o += 4) resourceMap.push(buf.readUInt32LE(o));
     } else if (type === RES_XML_START_ELEMENT_TYPE && pos + 36 <= buf.length) {
       const nameIdx = buf.readUInt32LE(pos + 20);
       const attrStart = buf.readUInt16LE(pos + 24);
@@ -125,7 +168,8 @@ export function decodeBinaryAxml(buf) {
         const rawValIdx = buf.readInt32LE(aPos + 8);
         const valType = buf[aPos + 15];
         const valData = buf.readInt32LE(aPos + 16);
-        const attrName = strings[aNameIdx] || `attr_${aNameIdx}`;
+        const mappedName = ANDROID_ATTR_NAMES[resourceMap[aNameIdx]];
+        const attrName = mappedName || strings[aNameIdx] || `attr_${aNameIdx}`;
 
         let value;
         if (valType === TYPE_STRING && rawValIdx >= 0 && rawValIdx < strings.length) {

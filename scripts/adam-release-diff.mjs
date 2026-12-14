@@ -10,13 +10,13 @@
  *
  * Usage:
  *   # Built-in timer every 6 hours (runs continuously, zero external cron needed):
- *   node scripts/adam-release-diff.mjs --watchlist watchlists/my-apps.json --interval-hours 6
+ *   node scripts/adam-release-diff.mjs --watchlist watchlists/example-apps.json --interval-hours 6
  *
  *   # Built-in timer every 30 minutes:
- *   node scripts/adam-release-diff.mjs --watchlist watchlists/my-apps.json --interval-min 30
+ *   node scripts/adam-release-diff.mjs --watchlist watchlists/example-apps.json --interval-min 30
  *
  *   # Single scan:
- *   node scripts/adam-release-diff.mjs --watchlist watchlists/my-apps.json --once
+ *   node scripts/adam-release-diff.mjs --watchlist watchlists/example-apps.json --once
  */
 
 import '../src/utils/inlineEnv.js';

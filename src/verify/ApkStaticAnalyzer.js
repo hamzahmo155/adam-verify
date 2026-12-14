@@ -18,7 +18,9 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
-import { decodeBinaryAxml, auditNetworkSecurityConfig } from './BinaryAxmlDecoder.js';
+import { decodeBinaryAxml, auditNetworkSecurityConfig, readArscGlobalStrings, isBinaryAxml } from './BinaryAxmlDecoder.js';
+import { auditManifest } from './ManifestAuditor.js';
+import { analyzeDexBytecode } from './DexBytecodeAnalyzer.js';
 
 const EOCD_SIG = 0x06054b50;
 const CD_SIG = 0x02014b50;
@@ -128,11 +130,12 @@ export function extractDexStrings(dexBuf, maxStrings = 65000) {
 }
 
 const SECRET_RULES = [
-  { id: 'STATIC-PRIVATE-KEY', severity: 'CRITICAL', title: 'مفتاح خاص مضمّن داخل الحزمة (Private Key)', regex: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----/ },
+  { id: 'STATIC-PRIVATE-KEY', severity: 'CRITICAL', title: 'مفتاح خاص مضمّن داخل الحزمة (Private Key)', regex: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----[^-]{32,4096}-----END (?:RSA |EC |DSA )?PRIVATE KEY-----/ },
   { id: 'STATIC-AWS-KEY', severity: 'CRITICAL', title: 'مفتاح AWS Access Key محتمل داخل الحزمة', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { id: 'STATIC-STRIPE-SECRET', severity: 'CRITICAL', title: 'مفتاح Stripe سري إنتاجي (sk_live_)', regex: /\bsk_live_[0-9A-Za-z]{16,}\b/ },
   { id: 'STATIC-GOOGLE-API-KEY', severity: 'MEDIUM', title: 'مفتاح Google API (AIza...) مضمّن في الحزمة', regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { id: 'STATIC-FIREBASE-DB', severity: 'LOW', title: 'رابط قاعدة بيانات Firebase Realtime مضمّن', regex: /https:\/\/[a-z0-9-]+\.firebaseio\.com\b/i }
+  { id: 'STATIC-FIREBASE-DB', severity: 'LOW', title: 'رابط قاعدة بيانات Firebase Realtime مضمّن', regex: /https:\/\/[a-z0-9-]+\.firebaseio\.com\b/i },
+  { id: 'STATIC-CREDENTIALED-URL', severity: 'HIGH', title: 'رابط يحوي بيانات دخول مضمّنة (scheme://user:password@host)', regex: /\b[a-z][a-z0-9+.-]{1,12}:\/\/[^\s:\/@]{1,64}:[^\s@\/]{1,64}@[a-z0-9.-]+/i }
 ];
 
 const DEX_ANTIPATTERN_RULES = [
@@ -210,6 +213,104 @@ const IGNORED_HTTP_HOSTS = new Set([
 
 const TEXT_SCAN_EXT_RE = /\.(json|properties|xml|txt|js|html|css|cfg|conf|env|yml|yaml|pem|key)$/i;
 
+const BYTECODE_FINDING_META = {
+  WEBVIEW_FILE_ACCESS: {
+    id: 'MASVS-CODE-WEBVIEW-FILE-ACCESS',
+    severity: 'HIGH',
+    title: 'تفعيل وصول WebView إلى ملفات الجهاز (setAllowFileAccess* = true)',
+    impact: 'يسمح لكود JavaScript داخل WebView بقراءة ملفات تطبيق خاصة عند فتح روابط غير موثوقة.',
+    recommendation: 'اضبط setAllowFileAccessFromFileURLs(false) وsetAllowUniversalAccessFromFileURLs(false) وقيّد الوصول بالملفات المحلية.'
+  },
+  WEBVIEW_JS_BRIDGE: {
+    id: 'MASVS-CODE-WEBVIEW-JS-BRIDGE',
+    severity: 'LOW',
+    title: 'تضمين واجهة WebView JavaScript Bridge في كود التطبيق (addJavascriptInterface)',
+    impact: 'تعريض دوال Java/Kotlin لصفحات WebView يوسّع سطح الهجوم عند تحميل محتوى خارجي.',
+    recommendation: 'حصر addJavascriptInterface على صفحات HTTPS موثوقة وتقييد الدوال المعلّمة بـ @JavascriptInterface.'
+  },
+  TLS_BYPASS_TRUSTMANAGER: {
+    id: 'MASVS-NETWORK-TLS-BYPASS',
+    severity: 'HIGH',
+    title: 'تجاوز التحقق من شهادات TLS في X509TrustManager (checkServerTrusted فارغة)',
+    impact: 'قبول جميع الشهادات يفتح الاتصال لاعتراض حركة الشبكة (MITM).',
+    recommendation: 'أزل TrustManager المخصّص واستخدم التحقق الافتراضي للشهادات في أندرويد.'
+  },
+  TLS_BYPASS_HOSTNAME: {
+    id: 'MASVS-NETWORK-TLS-BYPASS',
+    severity: 'HIGH',
+    title: 'تجاوز التحقق من اسم المضيف في HostnameVerifier (ترجع true دائماً)',
+    impact: 'تعطيل مطابقة اسم المضيف يسمح بقبول شهادة لأي نطاق آخر.',
+    recommendation: 'أزل HostnameVerifier المخصّص واعتمد التحقق القياسي.'
+  },
+  TLS_BYPASS_SSL_ERROR: {
+    id: 'MASVS-NETWORK-TLS-BYPASS',
+    severity: 'HIGH',
+    title: 'تجاوز أخطاء SSL داخل WebView (onReceivedSslError يستدعي handler.proceed)',
+    impact: 'متابعة تحميل الصفحة رغم فشل شهادة TLS يعرّض المستخدم لهجمات MITM.',
+    recommendation: 'استدعِ handler.cancel() عند أخطاء SSL ولا تستدعِ handler.proceed() في الإنتاج.'
+  },
+  ECB_CRYPTO: {
+    id: 'MASVS-CRYPTO-ECB',
+    severity: 'HIGH',
+    title: 'استخدام نمط تشفير ضعيف (AES/ECB أو DES) في كود التطبيق',
+    impact: 'نمط ECB يكشف الأنماط المتكررة في البيانات المشفرة ولا يحقق سرية دلالية.',
+    recommendation: 'استبدله بـ AES/GCM/NoPadding مع مفتاح مخزّن في Android Keystore.'
+  },
+  HARDCODED_CRYPTO_KEY: {
+    id: 'MASVS-CRYPTO-HARDCODED-KEY',
+    severity: 'HIGH',
+    title: 'مفتاح تشفير ثابت مضمّن في كود التطبيق (SecretKeySpec من قيمة ثابتة)',
+    impact: 'يمكن استخراج المفتاح من الـ APK وفك تشفير كل البيانات المحمية به.',
+    recommendation: 'ولّد مفاتيح عشوائية لكل جهاز واحفظها داخل Android Keystore.'
+  },
+  DYNAMIC_CODE_LOADING: {
+    id: 'MASVS-CODE-DYNAMIC-DEX',
+    severity: 'LOW',
+    title: 'تحميل كود ديناميكي في كود التطبيق (DexClassLoader / PathClassLoader)',
+    impact: 'تحميل ملفات DEX خارجية يرفع مخاطر تنفيذ كود غير موثوق إن لم يُتحقق من توقيعها.',
+    recommendation: 'أزل التحميل الديناميكي أو تحقق من توقيع ومسار الملف داخل التخزين الخاص المحمي.'
+  },
+  COMMAND_EXEC: {
+    id: 'MASVS-CODE-COMMAND-EXEC',
+    severity: 'MEDIUM',
+    title: 'تنفيذ أمر نظام ديناميكي (Runtime.exec بوسيط غير ثابت)',
+    impact: 'تمرير مدخلات غير ثابتة إلى Runtime.exec قد يؤدي إلى حقن أوامر نظام.',
+    recommendation: 'تجنّب Runtime.exec أو استخدم مصفوفة وسائط ثابتة مع تحقق صارم من المدخلات.'
+  },
+  SQL_INJECTION: {
+    id: 'MASVS-CODE-SQL-INJECTION',
+    severity: 'MEDIUM',
+    title: 'استعلام SQL مبني بدمج سلاسل ديناميكية (rawQuery / execSQL)',
+    impact: 'دمج المدخلات مباشرة في نصوص SQL قد يتيح حقن SQL.',
+    recommendation: 'استخدم المعاملات المرتبطة (selectionArgs / ?) بدلاً من دمج السلاسل.'
+  },
+  DESERIALIZATION_HOOK: {
+    id: 'MASVS-CODE-DESERIALIZATION',
+    severity: 'MEDIUM',
+    title: 'إلغاء تسلسل مخصّص (ObjectInputStream / readObject) في كود التطبيق',
+    impact: 'إلغاء تسلسل كائنات Java من مصادر غير موثوقة قد يؤدي لتنفيذ عمليات خطرة.',
+    recommendation: 'استبدل Java Serialization بصيغ بيانات آمنة مثل JSON أو Protobuf.'
+  },
+  DESERIALIZATION_CALL: {
+    id: 'MASVS-CODE-DESERIALIZATION',
+    severity: 'MEDIUM',
+    title: 'استدعاء ObjectInputStream.readObject في كود التطبيق',
+    impact: 'إلغاء تسلسل كائنات Java من مصادر غير موثوقة قد يؤدي لتنفيذ عمليات خطرة.',
+    recommendation: 'تجنّب ObjectInputStream على بيانات خارجية واستخدم محلّلاً مقيداً.'
+  },
+  SENSITIVE_LOG: {
+    id: 'MASVS-STORAGE-SENSITIVE-LOG',
+    severity: 'LOW',
+    title: 'تسجيل بيانات يُشتبه بحساسيتها عبر android.util.Log في كود التطبيق',
+    impact: 'كتابة كلمات المرور أو المفاتيح في logcat يعرضها للتسرب في بيئات التطوير والتشخيص.',
+    recommendation: 'أزل استدعاءات Log الحساسة في نسخ الإنتاج عبر ProGuard/R8.'
+  }
+};
+
+function shortClassName(desc) {
+  return String(desc || '').replace(/^L/, '').replace(/;$/, '').replace(/\//g, '.');
+}
+
 export function analyzeApkBuffer(buf, metadata = {}) {
   const entries = listZipEntries(buf);
 
@@ -217,6 +318,13 @@ export function analyzeApkBuffer(buf, metadata = {}) {
   let dexBytes = 0;
   let dexFilesScanned = 0;
   let totalDexStringsScanned = 0;
+  let totalBcClasses = 0;
+  let totalBcAppClasses = 0;
+  let totalBcLibClasses = 0;
+  let totalBcMethods = 0;
+  let totalBcInsns = 0;
+  let libraryFindingsSuppressed = 0;
+  const appBytecodeFindings = [];
   let assetsBytes = 0;
   let resBytes = 0;
   let libBytes = 0;
@@ -224,7 +332,19 @@ export function analyzeApkBuffer(buf, metadata = {}) {
   let hasV1Signature = false;
   let hasNetworkSecurityConfig = false;
   let networkSecurityConfigAudit = null;
+  let manifestAudit = null;
   const hasApkSigningBlock = buf.includes(Buffer.from('APK Sig Block 42', 'ascii'));
+
+  // Decode AndroidManifest.xml first so appPackage is known before scanning DEX bytecode
+  const manifestEntry = entries.find((e) => e.name === 'AndroidManifest.xml');
+  if (manifestEntry) {
+    const manBuf = extractZipEntryBuffer(buf, manifestEntry, 2 * 1024 * 1024);
+    if (manBuf) {
+      const decodedManifest = decodeBinaryAxml(manBuf);
+      if (decodedManifest.ok) manifestAudit = auditManifest(decodedManifest);
+    }
+  }
+  const effectivePackage = metadata.packageName || manifestAudit?.packageName || '';
 
   const largestEntries = [...entries]
     .sort((a, b) => b.compressedSize - a.compressedSize)
@@ -233,6 +353,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
 
   const secretHitsMap = new Map();
   const antiPatternHitsMap = new Map();
+  const bytecodeFindingsMap = new Map();
   const detectedSdksMap = new Map();
   const httpHosts = new Set();
   let filesScannedForHygiene = 0;
@@ -241,10 +362,49 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     if (/^classes\d*\.dex$/i.test(e.name)) {
       dexCount++;
       dexBytes += e.uncompressedSize;
-      // Extract and inspect real DEX string pool (up to first 8 DEX files / 16MB each for speed)
-      if (dexFilesScanned < 8 && e.uncompressedSize <= 16 * 1024 * 1024) {
+      // Extract and inspect real DEX string pool + Dalvik bytecode (up to first 12 DEX files / 16MB each)
+      if (dexFilesScanned < 12 && e.uncompressedSize <= 16 * 1024 * 1024) {
         const dexBuf = extractZipEntryBuffer(buf, e, 16 * 1024 * 1024);
         if (dexBuf) {
+          const bc = analyzeDexBytecode(dexBuf, { appPackage: effectivePackage });
+          const hasBytecodeClasses = bc.ok && bc.stats.classes > 0;
+          if (hasBytecodeClasses) {
+            totalBcClasses += bc.stats.classes;
+            totalBcAppClasses += bc.stats.appClasses;
+            totalBcLibClasses += bc.stats.libraryClasses;
+            totalBcMethods += bc.stats.methodsAnalyzed;
+            totalBcInsns += bc.stats.instructions;
+            for (const h of bc.appCleartextHosts) httpHosts.add(h);
+            for (const f of bc.findings) {
+              if (f.origin === 'library') {
+                libraryFindingsSuppressed++;
+                continue;
+              }
+              const meta = BYTECODE_FINDING_META[f.rule];
+              if (!meta) continue;
+              const loc = `${shortClassName(f.cls)}->${f.method}`;
+              appBytecodeFindings.push({ id: meta.id, rule: f.rule, severity: f.severity || meta.severity, location: loc, detail: f.detail, source: e.name });
+              const existing = bytecodeFindingsMap.get(meta.id);
+              if (!existing) {
+                bytecodeFindingsMap.set(meta.id, {
+                  id: meta.id,
+                  severity: f.severity || meta.severity,
+                  title: `${meta.title} (${loc})`,
+                  impact: `${meta.impact} [${f.detail}]`,
+                  recommendation: meta.recommendation,
+                  source: e.name,
+                  locations: [loc]
+                });
+              } else {
+                const rank = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1, INFO: 0 };
+                if ((rank[f.severity || meta.severity] || 0) > (rank[existing.severity] || 0)) {
+                  existing.severity = f.severity || meta.severity;
+                }
+                if (existing.locations.length < 5 && !existing.locations.includes(loc)) existing.locations.push(loc);
+              }
+            }
+          }
+
           const strings = extractDexStrings(dexBuf, 60000);
           if (strings.length > 0) {
             dexFilesScanned++;
@@ -258,10 +418,21 @@ export function analyzeApkBuffer(buf, metadata = {}) {
                   }
                 }
               }
-              // 2) Security anti-patterns in bytecode strings/methods
-              for (const ap of DEX_ANTIPATTERN_RULES) {
-                if (!antiPatternHitsMap.has(ap.id) && ap.match(s)) {
-                  antiPatternHitsMap.set(ap.id, { ...ap, source: e.name });
+              // 2) String-pool fallback ONLY for minimal synthetic DEX buffers with no class_defs
+              if (!hasBytecodeClasses) {
+                for (const ap of DEX_ANTIPATTERN_RULES) {
+                  if (!antiPatternHitsMap.has(ap.id) && ap.match(s)) {
+                    antiPatternHitsMap.set(ap.id, { ...ap, source: e.name });
+                  }
+                }
+                if (s.startsWith('http://') && s.length <= 200) {
+                  const um = CLEARTEXT_URL_RE.exec(s);
+                  if (um) {
+                    const host = um[1].toLowerCase();
+                    if (!IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
+                      httpHosts.add(host);
+                    }
+                  }
                 }
               }
               // 3) Hardcoded secret literals
@@ -279,16 +450,21 @@ export function analyzeApkBuffer(buf, metadata = {}) {
                   }
                 }
               }
-              // 4) Hardcoded cleartext http:// URLs
-              if (s.startsWith('http://') && s.length <= 200) {
-                const um = CLEARTEXT_URL_RE.exec(s);
-                if (um) {
-                  const host = um[1].toLowerCase();
-                  if (!IGNORED_HTTP_HOSTS.has(host) && !host.endsWith('.android.com') && !host.endsWith('.w3.org') && !host.endsWith('.apache.org')) {
-                    httpHosts.add(host);
-                  }
-                }
-              }
+            }
+          }
+        }
+      }
+    } else if (e.name === 'AndroidManifest.xml') {
+      // Already decoded before the DEX loop
+    } else if (e.name === 'resources.arsc') {
+      const arscBuf = extractZipEntryBuffer(buf, e, 16 * 1024 * 1024);
+      if (arscBuf) {
+        for (const s of readArscGlobalStrings(arscBuf)) {
+          if (s.length < 16 || s.length > 256) continue;
+          for (const rule of SECRET_RULES) {
+            const m = rule.regex.exec(s);
+            if (m && !secretHitsMap.has(`${rule.id}:${e.name}`)) {
+              secretHitsMap.set(`${rule.id}:${e.name}`, { id: rule.id, severity: rule.severity, title: rule.title, file: e.name, preview: maskSecret(m[0]) });
             }
           }
         }
@@ -323,11 +499,12 @@ export function analyzeApkBuffer(buf, metadata = {}) {
       filesScannedForHygiene < 120 &&
       e.uncompressedSize > 0 &&
       e.uncompressedSize <= 512 * 1024 &&
+      !e.name.startsWith('META-INF/') &&
       (TEXT_SCAN_EXT_RE.test(e.name) || e.name === 'assets/google-services.json');
 
     if (shouldScanText) {
       const contentBuf = extractZipEntryBuffer(buf, e, 512 * 1024);
-      if (contentBuf) {
+      if (contentBuf && !isBinaryAxml(contentBuf)) {
         filesScannedForHygiene++;
         const text = contentBuf.toString('utf8');
         for (const rule of SECRET_RULES) {
@@ -356,6 +533,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
 
   const abis = Object.entries(abiBytes).map(([abi, bytes]) => ({ abi, compressedMb: round2(bytes / 1048576) }));
   const secretFindings = [...secretHitsMap.values()];
+  const bytecodeFindings = [...bytecodeFindingsMap.values()];
   const antiPatternFindings = [...antiPatternHitsMap.values()].map(({ match: _m, ...rest }) => rest);
   const detectedSdks = [...detectedSdksMap.values()];
   const findings = [];
@@ -370,7 +548,19 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     });
   }
 
+  for (const bf of bytecodeFindings) {
+    findings.push({
+      id: bf.id,
+      severity: bf.severity,
+      title: bf.title,
+      impact: bf.impact,
+      recommendation: bf.recommendation,
+      locations: bf.locations
+    });
+  }
+
   for (const ap of antiPatternFindings) {
+    if (bytecodeFindingsMap.has(ap.id)) continue;
     findings.push({
       id: ap.id,
       severity: ap.severity,
@@ -382,6 +572,9 @@ export function analyzeApkBuffer(buf, metadata = {}) {
 
   if (networkSecurityConfigAudit?.findings?.length) {
     findings.push(...networkSecurityConfigAudit.findings);
+  }
+  if (manifestAudit?.findings?.length) {
+    findings.push(...manifestAudit.findings);
   }
 
   if (!hasApkSigningBlock) {
@@ -428,7 +621,17 @@ export function analyzeApkBuffer(buf, metadata = {}) {
       totalDexStringsScanned,
       dexUncompressedMb: round2(dexBytes / 1048576),
       detectedSdks,
-      antiPatterns: antiPatternFindings
+      antiPatterns: antiPatternFindings,
+      bytecodeAnalysis: {
+        classesScanned: totalBcClasses,
+        appClasses: totalBcAppClasses,
+        libraryClasses: totalBcLibClasses,
+        methodsAnalyzed: totalBcMethods,
+        instructionsAnalyzed: totalBcInsns,
+        appFindingsCount: appBytecodeFindings.length,
+        libraryFindingsSuppressed,
+        sampleAppFindings: appBytecodeFindings.slice(0, 25)
+      }
     },
     structure: {
       dexCount,
@@ -445,6 +648,7 @@ export function analyzeApkBuffer(buf, metadata = {}) {
     },
     hasNetworkSecurityConfig,
     networkSecurityConfigAudit,
+    manifestAudit: manifestAudit ? { packageName: manifestAudit.packageName, targetSdk: manifestAudit.targetSdk, flags: manifestAudit.flags, exportedComponents: manifestAudit.exportedComponents, grantUriProviders: manifestAudit.grantUriProviders } : null,
     cleartextResourceHosts: [...httpHosts].slice(0, 20),
     secretHygieneHits: secretFindings,
     findings
